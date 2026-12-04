@@ -8,6 +8,7 @@ system, rather than trusting the agent to choose to follow the rule.
 
 from __future__ import annotations
 
+import math
 import operator
 from dataclasses import dataclass, field
 from enum import Enum
@@ -31,7 +32,31 @@ _COMPARATORS = {
     "not_in": lambda value, bound: value not in bound,
 }
 
-_CLIPPABLE_OPS = {"gte", "lte", "gt", "lt"}
+# Only non-strict bounds are clippable: clipping to the bound itself satisfies
+# gte/lte, but a strict gt/lt bound has no well-defined "nearest" satisfying
+# value (it depends on the value type's granularity), so strict + CLIP is an
+# invalid configuration, rejected in Constraint.__post_init__.
+_CLIPPABLE_OPS = {"gte", "lte"}
+
+
+def _is_non_finite(value: Any) -> bool:
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+def _check(constraint: "Constraint", value: Any) -> str:
+    """Classify ``value`` against ``constraint``: 'ok', 'violated', or 'invalid'.
+
+    'invalid' means the comparison cannot establish compliance: the value or
+    bound is non-finite (NaN / infinity), or the values are incomparable
+    (the comparator raised). Invalid inputs are always denied, never clipped
+    into apparent compliance.
+    """
+    if _is_non_finite(value) or _is_non_finite(constraint.bound):
+        return "invalid"
+    try:
+        return "ok" if constraint.is_satisfied(value) else "violated"
+    except (TypeError, ValueError, ArithmeticError):
+        return "invalid"
 
 
 class InvalidConstraintError(ValueError):
@@ -162,17 +187,45 @@ class ConstraintEngine:
                 continue
 
             value = enforced[field_name]
+            denied: set = set()
             for constraint in constraints:
-                if constraint.is_satisfied(value):
+                status = _check(constraint, value)
+                if status == "ok":
                     continue
-                violations.append(constraint.describe())
-                if constraint.mode == EnforcementMode.CLIP:
+                if status == "invalid":
+                    violations.append(
+                        f"{constraint.describe()}: value {value!r} is incomparable or non-finite"
+                    )
+                    allowed = False
+                    denied.add(id(constraint))
+                    applied.append(f"rejected: '{field_name}' violates {constraint.describe()}")
+                elif constraint.mode == EnforcementMode.CLIP:
+                    violations.append(constraint.describe())
                     value = constraint.clip(value)
                     enforced[field_name] = value
                     applied.append(f"clipped '{field_name}' to satisfy {constraint.describe()}")
                 else:
+                    violations.append(constraint.describe())
                     allowed = False
+                    denied.add(id(constraint))
                     applied.append(f"rejected: '{field_name}' violates {constraint.describe()}")
+
+            # Final-candidate revalidation: clipping for one rule can move a
+            # value out of compliance with another rule on the same field.
+            # An action may only be allowed if the value that would actually
+            # leave the system satisfies every rule, not each rule in isolation.
+            final_value = enforced[field_name]
+            for constraint in constraints:
+                if id(constraint) in denied:
+                    continue
+                if _check(constraint, final_value) != "ok":
+                    allowed = False
+                    if constraint.describe() not in violations:
+                        violations.append(constraint.describe())
+                    applied.append(
+                        f"rejected: final value for '{field_name}' violates "
+                        f"{constraint.describe()} after enforcement"
+                    )
 
         result = EnforcementResult(
             action=enforced,

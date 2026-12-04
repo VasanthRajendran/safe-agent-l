@@ -128,6 +128,65 @@ def test_history_is_auditable():
     assert engine.history[1].allowed is True
 
 
+def test_clip_mode_with_strict_gt_is_invalid_config():
+    with pytest.raises(InvalidConstraintError):
+        Constraint(field="price", op="gt", bound=10.0, mode=EnforcementMode.CLIP)
+
+
+def test_clip_mode_with_strict_lt_is_invalid_config():
+    with pytest.raises(InvalidConstraintError):
+        Constraint(field="price", op="lt", bound=10.0, mode=EnforcementMode.CLIP)
+
+
+def test_final_value_is_revalidated_when_clips_conflict():
+    # Each clip satisfies its own rule in isolation, but no value can satisfy
+    # both; the final candidate (20) violates gte 50, so it must be denied.
+    engine = ConstraintEngine(
+        [
+            Constraint(field="price", op="gte", bound=50.0, mode=EnforcementMode.CLIP),
+            Constraint(field="price", op="lte", bound=20.0, mode=EnforcementMode.CLIP),
+        ]
+    )
+    result = engine.enforce({"price": 30.0})
+    assert result.allowed is False
+    assert any("final" in entry for entry in result.applied_constraints)
+
+
+def test_final_value_is_revalidated_after_clipping_into_another_reject_rule():
+    engine = ConstraintEngine(
+        [
+            Constraint(field="price", op="lte", bound=100.0, mode=EnforcementMode.CLIP),
+            Constraint(field="price", op="gte", bound=200.0),
+        ]
+    )
+    result = engine.enforce({"price": 150.0})
+    assert result.allowed is False
+
+
+def test_incomparable_value_is_denied_not_raised():
+    engine = ConstraintEngine([Constraint(field="price", op="gte", bound=10.0)])
+    result = engine.enforce({"price": "not-a-number"})
+    assert result.allowed is False
+    assert result.violations
+
+
+def test_incomparable_value_is_not_clipped_into_compliance():
+    engine = ConstraintEngine([Constraint(field="price", op="gte", bound=10.0, mode=EnforcementMode.CLIP)])
+    result = engine.enforce({"price": "not-a-number"})
+    assert result.allowed is False
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_value_is_denied_in_reject_and_clip_modes(bad_value):
+    reject = ConstraintEngine([Constraint(field="price", op="lte", bound=100.0)])
+    assert reject.enforce({"price": bad_value}).allowed is False
+    clip = ConstraintEngine([Constraint(field="price", op="lte", bound=100.0, mode=EnforcementMode.CLIP)])
+    clipped = clip.enforce({"price": bad_value})
+    assert clipped.allowed is False
+    # A non-finite input must not be silently coerced to the bound.
+    assert clipped.action["price"] == bad_value or clipped.action["price"] != clipped.action["price"]
+
+
 def test_len_reports_number_of_constrained_fields():
     engine = ConstraintEngine(
         [
