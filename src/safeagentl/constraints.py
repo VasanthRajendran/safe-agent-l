@@ -8,6 +8,7 @@ system, rather than trusting the agent to choose to follow the rule.
 
 from __future__ import annotations
 
+import copy
 import math
 import operator
 from dataclasses import dataclass, field
@@ -117,6 +118,15 @@ class EnforcementResult:
     violations: List[str] = field(default_factory=list)
     allowed: bool = True
 
+    def __post_init__(self) -> None:
+        # Snapshot isolation: the enforced and original actions must be deep,
+        # independent copies, so later mutation of the caller's action (or of
+        # the returned action) cannot rewrite what was recorded.
+        self.action = copy.deepcopy(self.action)
+        self.original_action = copy.deepcopy(self.original_action)
+        self.applied_constraints = list(self.applied_constraints)
+        self.violations = list(self.violations)
+
 
 class ConstraintEngine:
     """Restricts an agent's action space to what organization policy permits.
@@ -171,7 +181,7 @@ class ConstraintEngine:
         on it is violated; CLIP-mode constraints instead coerce the value.
         Missing fields are ignored unless a constraint is marked ``required=True``.
         """
-        enforced = dict(action)
+        enforced = copy.deepcopy(action)
         applied: List[str] = []
         violations: List[str] = []
         allowed = True
@@ -229,10 +239,12 @@ class ConstraintEngine:
 
         result = EnforcementResult(
             action=enforced,
-            original_action=dict(action),
+            original_action=copy.deepcopy(action),
             applied_constraints=applied,
             violations=violations,
             allowed=allowed,
         )
-        self.history.append(result)
+        # History holds its own snapshot: mutating the returned result must
+        # not rewrite the audit record.
+        self.history.append(copy.deepcopy(result))
         return result
