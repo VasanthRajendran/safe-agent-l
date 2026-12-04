@@ -20,7 +20,7 @@ from .constraints import (
     EnforcementResult,
     InvalidConstraintError,
 )
-from .explainability import DecisionLogger, DecisionTrace, TraceIncompleteError
+from .explainability import DecisionLogger, DecisionTrace, TraceIncompleteError, TraceWriteError
 from .network import PartitionTolerantCache, Priority, PriorityRouter, TimeoutToSafeDefault
 from .safety import AnomalyDetector, CircuitBreaker, CircuitState, SafetyCheckResult, SafetyStack
 
@@ -38,6 +38,7 @@ __all__ = [
     "DecisionLogger",
     "DecisionTrace",
     "TraceIncompleteError",
+    "TraceWriteError",
     "AnomalyDetector",
     "CircuitBreaker",
     "CircuitState",

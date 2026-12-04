@@ -30,6 +30,15 @@ class TraceIncompleteError(Exception):
     """Raised when a decision trace does not meet the logger's completeness bar."""
 
 
+class TraceWriteError(Exception):
+    """Raised when a decision trace cannot be persisted to the configured sink.
+
+    Audit persistence is fail-closed: when a sink is configured and the write
+    fails, the trace is not treated as logged and the caller must not proceed
+    as if the decision had been audited.
+    """
+
+
 @dataclass
 class DecisionTrace:
     """A reconstructable record of a single autonomous decision.
@@ -46,6 +55,12 @@ class DecisionTrace:
     reasoning: List[str] = field(default_factory=list)
     decision_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: float = field(default_factory=time.time)
+    # Explicit audit outcome (populated by SafeAgent for governed decisions;
+    # left at these defaults for traces constructed directly).
+    allowed: Optional[bool] = None
+    reason: str = ""
+    original_action: Optional[Dict[str, Any]] = None
+    policy_identity: str = ""
 
     def __post_init__(self) -> None:
         # Snapshot isolation: a trace is an audit record. Deep-copy the
@@ -53,6 +68,7 @@ class DecisionTrace:
         # cannot rewrite the recorded decision.
         self.input_state = copy.deepcopy(self.input_state)
         self.output = copy.deepcopy(self.output)
+        self.original_action = copy.deepcopy(self.original_action)
         self.applied_constraints = list(self.applied_constraints)
         self.reasoning = list(self.reasoning)
 
@@ -106,10 +122,19 @@ class DecisionLogger:
                 f"Decision trace is {score:.0%} complete; this logger requires "
                 f"{self.min_completeness:.0%}. Missing one or more of: {REQUIRED_TRACE_FIELDS}"
             )
-        self._traces[trace.decision_id] = trace
         if self.sink_path is not None:
-            with self.sink_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(trace.to_dict(), default=str) + "\n")
+            # Persist first: if the audit write fails, the trace must not be
+            # kept in memory as if it had been logged, and the failure must
+            # surface as a TraceWriteError so no caller can return an
+            # allowed, unaudited decision.
+            try:
+                with self.sink_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(trace.to_dict(), default=str) + "\n")
+            except (OSError, TypeError, ValueError) as exc:
+                raise TraceWriteError(
+                    f"Failed to persist decision trace {trace.decision_id} to {self.sink_path}: {exc}"
+                ) from exc
+        self._traces[trace.decision_id] = trace
         self._evict_expired()
         return trace
 
