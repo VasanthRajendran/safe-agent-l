@@ -9,6 +9,8 @@ system, rather than trusting the agent to choose to follow the rule.
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 import operator
 from dataclasses import dataclass, field
@@ -147,6 +149,42 @@ class ConstraintEngine:
 
     def constraints_for(self, field_name: str) -> List[Constraint]:
         return list(self._constraints.get(field_name, []))
+
+    @property
+    def policy_identity(self) -> str:
+        """A stable identity for the configured policy (the constraint set).
+
+        Derived from a canonical rendering of every registered constraint, so
+        two engines with the same configuration share an identity and any
+        configuration change produces a different one. Decision traces carry
+        this identity so an auditor can tell which policy governed a decision.
+        (Full policy documents with their own ids/digests arrive with the
+        declarative-policy work in Phase A; this identifies the in-code
+        configuration until then.)
+        """
+
+        def canonical_bound(bound: Any) -> Any:
+            if isinstance(bound, (set, frozenset)):
+                return sorted(repr(item) for item in bound)
+            if isinstance(bound, dict):
+                return {str(key): canonical_bound(bound[key]) for key in sorted(bound, key=str)}
+            if isinstance(bound, (list, tuple)):
+                return [canonical_bound(item) for item in bound]
+            return repr(bound)
+
+        entries = [
+            {
+                "field": constraint.field,
+                "op": constraint.op,
+                "bound": canonical_bound(constraint.bound),
+                "mode": constraint.mode.value,
+                "required": constraint.required,
+            }
+            for field_name in sorted(self._constraints)
+            for constraint in self._constraints[field_name]
+        ]
+        canonical = json.dumps(entries, sort_keys=True, default=str)
+        return f"constraints:sha256:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
     def __len__(self) -> int:
         return len(self._constraints)

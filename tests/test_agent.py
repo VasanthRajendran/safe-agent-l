@@ -140,6 +140,54 @@ def test_non_mapping_proposal_becomes_a_traced_denial(bad_proposal):
     assert len(agent.logger) == 1
 
 
+def test_trace_carries_explicit_outcome_reason_and_original_action():
+    agent = build_agent()
+    decision = agent.decide({"sku": "A1"}, propose_fn=lambda state: {"price": 1.0})
+    assert decision.allowed is False
+    assert decision.trace.allowed is False
+    assert decision.trace.reason == "constraint_violation"
+    assert decision.trace.original_action == {"price": 1.0}
+    assert decision.trace.output == {"price": 1.0}
+    assert decision.trace.policy_identity  # identifies the enforcing policy configuration
+
+
+def test_trace_original_action_shows_pre_clip_proposal():
+    from safeagentl.constraints import EnforcementMode
+
+    engine = ConstraintEngine([Constraint(field="price", op="lte", bound=100.0, mode=EnforcementMode.CLIP)])
+    agent = build_agent(constraint_engine=engine)
+    decision = agent.decide({"sku": "A1"}, propose_fn=lambda state: {"price": 150.0})
+    assert decision.allowed is True
+    assert decision.action == {"price": 100.0}
+    assert decision.trace.allowed is True
+    assert decision.trace.reason == ""
+    assert decision.trace.original_action == {"price": 150.0}
+    assert decision.trace.output == {"price": 100.0}
+
+
+def test_policy_identity_is_stable_and_configuration_sensitive():
+    agent_a = build_agent()
+    agent_b = build_agent()
+    other = build_agent(
+        constraint_engine=ConstraintEngine([Constraint(field="price", op="gte", bound=999.0)])
+    )
+    id_a = agent_a.decide({}, propose_fn=lambda s: {"price": 25.0}).trace.policy_identity
+    id_b = agent_b.decide({}, propose_fn=lambda s: {"price": 25.0}).trace.policy_identity
+    id_other = other.decide({}, propose_fn=lambda s: {"price": 25.0}).trace.policy_identity
+    assert id_a == id_b
+    assert id_a != id_other
+
+
+def test_failed_audit_write_never_returns_an_allowed_decision(tmp_path):
+    from safeagentl.explainability import TraceWriteError
+
+    logger = DecisionLogger(sink_path=tmp_path / "missing-dir" / "audit.jsonl")
+    agent = build_agent(logger=logger)
+    with pytest.raises(TraceWriteError):
+        agent.decide({"sku": "A1"}, propose_fn=lambda state: {"price": 25.0})
+    assert len(logger) == 0  # the un-persisted trace is not kept as if audited
+
+
 def test_conformance_none_without_constraints_or_logging():
     agent = SafeAgent(agent_id="bare")
     assert agent.assess_conformance() == ConformanceLevel.NONE

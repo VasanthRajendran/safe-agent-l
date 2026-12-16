@@ -78,6 +78,12 @@ class SafeAgent:
     ) -> Decision:
         """Produce a governed decision for ``input_state`` using ``propose_fn``
         as the underlying (unconstrained) agent policy.
+
+        Every outcome is traced with explicit ``allowed`` / ``reason`` /
+        ``original_action`` / ``policy_identity`` fields. If the configured
+        audit sink cannot be written, ``TraceWriteError`` propagates
+        instead of returning a decision: an allowed decision is never
+        returned without its audit record.
         """
         reasoning: List[str] = []
         # Snapshot the input before the proposal step: the proposal function
@@ -94,18 +100,30 @@ class SafeAgent:
                 proposed, timed_out = self.timeout_guard.run(propose_fn, copy.deepcopy(input_state))
                 if timed_out:
                     reasoning.append("proposal exceeded timeout budget; defaulted to safe (deny) state")
-                    trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+                    trace = self._log(
+                        input_snapshot,
+                        [],
+                        {},
+                        reasoning,
+                        allowed=False,
+                        reason="timeout_to_safe_default",
+                        original_action={},
+                    )
                     return Decision(allowed=False, action={}, trace=trace, reason="timeout_to_safe_default")
             else:
                 proposed = propose_fn(copy.deepcopy(input_state))
         except Exception as exc:  # a failing proposal is a traced denial, never a crash or an allow
             reasoning.append(f"proposal failed: {type(exc).__name__}: {exc}")
-            trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+            trace = self._log(
+                input_snapshot, [], {}, reasoning, allowed=False, reason="proposal_failed", original_action={}
+            )
             return Decision(allowed=False, action={}, trace=trace, reason="proposal_failed")
 
         if not isinstance(proposed, Mapping):
             reasoning.append(f"proposal returned a non-mapping result: {type(proposed).__name__}")
-            trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+            trace = self._log(
+                input_snapshot, [], {}, reasoning, allowed=False, reason="invalid_proposal", original_action={}
+            )
             return Decision(allowed=False, action={}, trace=trace, reason="invalid_proposal")
 
         enforcement: EnforcementResult = self.constraint_engine.enforce(copy.deepcopy(dict(proposed)))
@@ -113,7 +131,13 @@ class SafeAgent:
 
         if not enforcement.allowed:
             trace = self._log(
-                input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
+                input_snapshot,
+                enforcement.applied_constraints,
+                enforcement.action,
+                reasoning,
+                allowed=False,
+                reason="constraint_violation",
+                original_action=enforcement.original_action,
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="constraint_violation")
 
@@ -121,11 +145,25 @@ class SafeAgent:
         if not safety_result.safe:
             reasoning.append(f"safety layers denied action: {safety_result.failed_layers}")
             trace = self._log(
-                input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
+                input_snapshot,
+                enforcement.applied_constraints,
+                enforcement.action,
+                reasoning,
+                allowed=False,
+                reason="safety_control_triggered",
+                original_action=enforcement.original_action,
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="safety_control_triggered")
 
-        trace = self._log(input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=True)
+        trace = self._log(
+            input_snapshot,
+            enforcement.applied_constraints,
+            enforcement.action,
+            reasoning,
+            allowed=True,
+            reason="",
+            original_action=enforcement.original_action,
+        )
         return Decision(allowed=True, action=enforcement.action, trace=trace, reason="")
 
     def _log(
@@ -135,6 +173,8 @@ class SafeAgent:
         output: Dict[str, Any],
         reasoning: List[str],
         allowed: bool,
+        reason: str = "",
+        original_action: Optional[Dict[str, Any]] = None,
     ) -> DecisionTrace:
         trace = DecisionTrace(
             agent_id=self.agent_id,
@@ -142,6 +182,10 @@ class SafeAgent:
             applied_constraints=list(applied_constraints),
             output=dict(output),
             reasoning=list(reasoning) + [f"allowed={allowed}"],
+            allowed=allowed,
+            reason=reason,
+            original_action=original_action,
+            policy_identity=self.constraint_engine.policy_identity,
         )
         return self.logger.log(trace)
 

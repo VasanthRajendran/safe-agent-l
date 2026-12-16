@@ -64,6 +64,29 @@ def test_sink_path_writes_append_only_jsonl(tmp_path):
     assert record["agent_id"] == "pricing-agent-1"
 
 
+def test_sink_write_failure_raises_trace_write_error_and_stores_nothing(tmp_path):
+    from safeagentl.explainability import TraceWriteError
+
+    logger = DecisionLogger(sink_path=tmp_path / "missing-dir" / "audit.jsonl")
+    with pytest.raises(TraceWriteError):
+        logger.log(make_trace())
+    assert len(logger) == 0
+
+
+def test_trace_write_error_is_exported_at_package_level():
+    import safeagentl
+
+    assert safeagentl.TraceWriteError is not None
+
+
+def test_trace_explicit_fields_round_trip_through_to_dict():
+    trace = make_trace(allowed=True, reason="", original_action={"price": 30.0}, policy_identity="policy:test")
+    record = trace.to_dict()
+    assert record["allowed"] is True
+    assert record["original_action"] == {"price": 30.0}
+    assert record["policy_identity"] == "policy:test"
+
+
 def test_min_completeness_can_be_relaxed():
     logger = DecisionLogger(min_completeness=0.5)
     partial = DecisionTrace(agent_id="a", input_state={}, applied_constraints=[], output={"x": 1})
