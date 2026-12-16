@@ -8,6 +8,7 @@ state, applied constraints, and output selection for any agent action.
 
 from __future__ import annotations
 
+import copy
 import json
 import time
 import uuid
@@ -45,6 +46,15 @@ class DecisionTrace:
     reasoning: List[str] = field(default_factory=list)
     decision_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     timestamp: float = field(default_factory=time.time)
+
+    def __post_init__(self) -> None:
+        # Snapshot isolation: a trace is an audit record. Deep-copy the
+        # mutable fields so mutating the caller's input/output afterwards
+        # cannot rewrite the recorded decision.
+        self.input_state = copy.deepcopy(self.input_state)
+        self.output = copy.deepcopy(self.output)
+        self.applied_constraints = list(self.applied_constraints)
+        self.reasoning = list(self.reasoning)
 
     def completeness_score(self) -> float:
         """Fraction of :data:`REQUIRED_TRACE_FIELDS` that are populated.

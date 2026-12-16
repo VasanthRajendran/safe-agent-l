@@ -187,6 +187,20 @@ def test_non_finite_value_is_denied_in_reject_and_clip_modes(bad_value):
     assert clipped.action["price"] == bad_value or clipped.action["price"] != clipped.action["price"]
 
 
+def test_enforcement_snapshots_are_isolated_from_caller_mutation():
+    engine = ConstraintEngine([Constraint(field="price", op="gte", bound=1.0)])
+    action = {"price": 25.0, "meta": {"tags": ["x"]}}
+    result = engine.enforce(action)
+    action["meta"]["tags"].append("mutated-input")
+    action["price"] = 0.0
+    assert result.action == {"price": 25.0, "meta": {"tags": ["x"]}}
+    assert result.original_action == {"price": 25.0, "meta": {"tags": ["x"]}}
+    # Mutating the returned action must not rewrite the recorded original or history.
+    result.action["meta"]["tags"].append("mutated-result")
+    assert result.original_action == {"price": 25.0, "meta": {"tags": ["x"]}}
+    assert engine.history[0].action == {"price": 25.0, "meta": {"tags": ["x"]}}
+
+
 def test_len_reports_number_of_constrained_fields():
     engine = ConstraintEngine(
         [

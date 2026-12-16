@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from safeagentl.agent import ConformanceLevel, SafeAgent
 from safeagentl.constraints import Constraint, ConstraintEngine
 from safeagentl.explainability import DecisionLogger
@@ -71,6 +73,71 @@ def test_decide_uses_the_passed_in_empty_logger_and_engine_instances():
     assert agent.logger is logger
     agent.decide({"sku": "A1"}, propose_fn=lambda state: {"price": 25.0})
     assert len(logger) == 1
+
+
+def test_decision_snapshots_are_isolated_from_caller_mutation():
+    agent = build_agent()
+    input_state = {"ctx": {"flags": ["a"]}}
+    proposed = {"price": 25.0, "meta": {"tags": ["x"]}}
+    decision = agent.decide(input_state, propose_fn=lambda state: proposed)
+    # Mutating every object the caller still holds must not rewrite the trace.
+    proposed["meta"]["tags"].append("mutated-proposal")
+    input_state["ctx"]["flags"].append("mutated-input")
+    decision.action["meta"]["tags"].append("mutated-decision")
+    assert decision.trace.input_state == {"ctx": {"flags": ["a"]}}
+    assert decision.trace.output == {"price": 25.0, "meta": {"tags": ["x"]}}
+    # And mutating the trace must not rewrite the returned action.
+    decision.trace.output["meta"]["tags"].append("mutated-trace")
+    assert decision.action == {"price": 25.0, "meta": {"tags": ["x", "mutated-decision"]}}
+
+
+def test_propose_fn_cannot_mutate_the_traced_input_state():
+    agent = build_agent()
+    input_state = {"ctx": {"flags": ["a"]}}
+
+    def propose(state):
+        state["ctx"]["flags"].append("mutated-by-proposal")
+        return {"price": 25.0}
+
+    decision = agent.decide(input_state, propose_fn=propose)
+    assert decision.trace.input_state == {"ctx": {"flags": ["a"]}}
+
+
+def test_proposal_exception_becomes_a_traced_denial():
+    agent = build_agent()
+
+    def propose(state):
+        raise RuntimeError("model exploded")
+
+    decision = agent.decide({"sku": "A1"}, propose_fn=propose)
+    assert decision.allowed is False
+    assert decision.reason == "proposal_failed"
+    assert decision.action == {}
+    assert decision.trace is not None
+    assert len(agent.logger) == 1
+    assert any("model exploded" in line for line in decision.trace.reasoning)
+
+
+def test_proposal_exception_under_timeout_guard_becomes_a_traced_denial():
+    guard = TimeoutToSafeDefault(timeout=5.0, safe_default={})
+    agent = build_agent(timeout_guard=guard)
+    try:
+        decision = agent.decide({"sku": "A1"}, propose_fn=lambda state: 1 / 0)
+        assert decision.allowed is False
+        assert decision.reason == "proposal_failed"
+        assert decision.trace is not None
+    finally:
+        guard.shutdown()
+
+
+@pytest.mark.parametrize("bad_proposal", [[1, 2], None, "price=25", 42])
+def test_non_mapping_proposal_becomes_a_traced_denial(bad_proposal):
+    agent = build_agent()
+    decision = agent.decide({"sku": "A1"}, propose_fn=lambda state: bad_proposal)
+    assert decision.allowed is False
+    assert decision.reason == "invalid_proposal"
+    assert decision.trace is not None
+    assert len(agent.logger) == 1
 
 
 def test_conformance_none_without_constraints_or_logging():

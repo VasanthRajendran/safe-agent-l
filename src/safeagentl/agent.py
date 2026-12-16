@@ -7,6 +7,8 @@ proposed IEEE Recommended Practice's "reference architecture" requirement.
 
 from __future__ import annotations
 
+import copy
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
@@ -32,6 +34,11 @@ class Decision:
     action: Dict[str, Any]
     trace: Optional[DecisionTrace]
     reason: str = ""
+
+    def __post_init__(self) -> None:
+        # The returned action is an independent snapshot: mutating it must
+        # not rewrite the trace's recorded output, and vice versa.
+        self.action = copy.deepcopy(self.action)
 
 
 class SafeAgent:
@@ -73,27 +80,40 @@ class SafeAgent:
         as the underlying (unconstrained) agent policy.
         """
         reasoning: List[str] = []
+        # Snapshot the input before the proposal step: the proposal function
+        # receives its own copy, so it cannot mutate what gets traced.
+        input_snapshot = copy.deepcopy(input_state)
 
         if self.policy_cache is not None:
             _, stale = self.policy_cache.get()
             if stale:
                 reasoning.append("policy cache stale: enforcing last-known-good policy (partition tolerance)")
 
-        if self.timeout_guard is not None:
-            proposed, timed_out = self.timeout_guard.run(propose_fn, input_state)
-            if timed_out:
-                reasoning.append("proposal exceeded timeout budget; defaulted to safe (deny) state")
-                trace = self._log(input_state, [], {}, reasoning, allowed=False)
-                return Decision(allowed=False, action={}, trace=trace, reason="timeout_to_safe_default")
-        else:
-            proposed = propose_fn(input_state)
+        try:
+            if self.timeout_guard is not None:
+                proposed, timed_out = self.timeout_guard.run(propose_fn, copy.deepcopy(input_state))
+                if timed_out:
+                    reasoning.append("proposal exceeded timeout budget; defaulted to safe (deny) state")
+                    trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+                    return Decision(allowed=False, action={}, trace=trace, reason="timeout_to_safe_default")
+            else:
+                proposed = propose_fn(copy.deepcopy(input_state))
+        except Exception as exc:  # a failing proposal is a traced denial, never a crash or an allow
+            reasoning.append(f"proposal failed: {type(exc).__name__}: {exc}")
+            trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+            return Decision(allowed=False, action={}, trace=trace, reason="proposal_failed")
 
-        enforcement: EnforcementResult = self.constraint_engine.enforce(proposed)
+        if not isinstance(proposed, Mapping):
+            reasoning.append(f"proposal returned a non-mapping result: {type(proposed).__name__}")
+            trace = self._log(input_snapshot, [], {}, reasoning, allowed=False)
+            return Decision(allowed=False, action={}, trace=trace, reason="invalid_proposal")
+
+        enforcement: EnforcementResult = self.constraint_engine.enforce(copy.deepcopy(dict(proposed)))
         reasoning.extend(enforcement.applied_constraints)
 
         if not enforcement.allowed:
             trace = self._log(
-                input_state, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
+                input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="constraint_violation")
 
@@ -101,11 +121,11 @@ class SafeAgent:
         if not safety_result.safe:
             reasoning.append(f"safety layers denied action: {safety_result.failed_layers}")
             trace = self._log(
-                input_state, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
+                input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=False
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="safety_control_triggered")
 
-        trace = self._log(input_state, enforcement.applied_constraints, enforcement.action, reasoning, allowed=True)
+        trace = self._log(input_snapshot, enforcement.applied_constraints, enforcement.action, reasoning, allowed=True)
         return Decision(allowed=True, action=enforcement.action, trace=trace, reason="")
 
     def _log(
