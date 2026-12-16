@@ -36,6 +36,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
@@ -92,3 +93,8 @@ source = ["safeagentl"]
 
 [tool.coverage.report]
 show_missing = true
+# Measured baseline 2026-12-16 (Python 3.12): 448/540 statements = 82.96%.
+# Floor sits at the integer below the measurement: passes at baseline,
+# fails on regression. Raise it as coverage improves; never lower it
+# to make a red build green.
+fail_under = 82

@@ -20,7 +20,11 @@ ruff check .              # lint
 mypy                      # type check
 ```
 
-CI runs the same three checks across Python 3.9–3.12.
+CI runs the same three checks across Python 3.9–3.13, with a coverage
+floor at the measured baseline (`fail_under` in `pyproject.toml`). It also
+builds the wheel and sdist and smoke-tests both installed into fresh
+virtual environments outside the checkout (`scripts/`), verifying
+`py.typed`, the license, and zero runtime dependencies.
 
 ## Workflow
 

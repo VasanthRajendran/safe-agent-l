@@ -9,6 +9,14 @@ which will always be listed here).
 
 ## [Unreleased]
 
+### Added
+
+- CI now verifies core compatibility across Python 3.9–3.13 and
+  smoke-tests the built wheel and sdist installed into fresh virtual
+  environments outside the checkout, checking `py.typed`, the shipped
+  license, and zero runtime dependencies. Test coverage is gated at the
+  measured baseline.
+
 ## [0.3.0] - 2026-10-12
 
 ### Added

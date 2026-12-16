@@ -36,11 +36,13 @@ jobs:
 
   test:
     # Pinned: ubuntu-latest (26.04) no longer offers Python 3.9, which the
-    # package still supports; 22.04 provides the full 3.9-3.12 matrix.
+    # package still supports; 22.04 provides the full 3.9-3.13 matrix.
     runs-on: ubuntu-22.04
     strategy:
+      # Report every Python version, not just the first failure.
+      fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -48,8 +50,46 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install package
         run: pip install -e ".[dev]"
-      - name: Run tests with coverage
+      # Coverage floor (fail_under in pyproject.toml) is the measured
+      # baseline; a drop below it fails this job on every Python version.
+      - name: Run tests with coverage gate
         run: pytest --cov=safeagentl --cov-report=term-missing
+
+  distributions:
+    # Verify what users actually install, at both ends of the supported
+    # Python range: build the wheel and sdist, check their contents, then
+    # install each into a fresh virtual environment and smoke-test it from
+    # outside the checkout (py.typed, zero runtime dependencies, and an
+    # allowed + denied governed decision with audit traces).
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build wheel and sdist
+        run: |
+          pip install build twine
+          python -m build
+          twine check dist/*
+      - name: Check distribution contents
+        run: python scripts/check_distribution_contents.py dist
+      - name: Smoke-test the installed wheel outside the checkout
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/scripts/smoke_installed_distribution.py" --checkout "$GITHUB_WORKSPACE"
+      - name: Smoke-test the installed sdist outside the checkout
+        run: |
+          python -m venv /tmp/sdist-venv
+          /tmp/sdist-venv/bin/pip install dist/*.tar.gz
+          cd /tmp
+          /tmp/sdist-venv/bin/python "$GITHUB_WORKSPACE/scripts/smoke_installed_distribution.py" --checkout "$GITHUB_WORKSPACE"
 
   langchain-integration:
     runs-on: ubuntu-latest
