@@ -413,8 +413,8 @@ class Authority:
         """Authenticate caller and grant chain before the proposer runs."""
         with self._lock:
             if self._closed or self.receipts.closed:
-                reason = self._closed_reason if self._closed else AuthzReason.AUDIT_UNAVAILABLE
-                return AuthzResult(False, reason, None, ())
+                closed_reason = self._closed_reason if self._closed else AuthzReason.AUDIT_UNAVAILABLE
+                return AuthzResult(False, closed_reason, None, ())
             try:
                 caller = self._authenticate(credential)
             except AuthzDenied as denied:
