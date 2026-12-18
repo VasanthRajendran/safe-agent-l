@@ -298,7 +298,8 @@ class SafeAgent:
         reason = authority._check_action(grant_id, operation_name, final_params)
         if reason is not None:
             return self._authz_denial(
-                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, final_params
+                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, final_params,
+                evidence=reasoning, original_params=params,
             )
 
         safety_result = self.safety_stack.check(copy.deepcopy(final_params))
@@ -311,7 +312,8 @@ class SafeAgent:
                 operation_name,
                 final_params,
                 reason_override="safety_control_triggered",
-                evidence=[f"safety layers denied action: {safety_result.failed_layers}"],
+                evidence=reasoning + [f"safety layers denied action: {safety_result.failed_layers}"],
+                original_params=params,
             )
 
         action = {"operation": operation_name, "params": dict(final_params)}
@@ -359,6 +361,7 @@ class SafeAgent:
         *,
         reason_override: Optional[str] = None,
         evidence: Optional[List[str]] = None,
+        original_params: Optional[Dict[str, Any]] = None,
     ) -> Decision:
         authority = self.authorization
         assert authority is not None
@@ -374,7 +377,13 @@ class SafeAgent:
                 list(evidence or []),
                 action,
                 [f"authorization denied: {reason_text}"] + list(evidence or []),
-                allowed=False, reason=reason_text, original_action=action,
+                allowed=False,
+                reason=reason_text,
+                original_action=(
+                    {"operation": operation_name, "params": dict(original_params)}
+                    if operation_name is not None and original_params is not None
+                    else action
+                ),
             )
         except Exception:
             authority.close_on_audit_failure()

@@ -413,3 +413,20 @@ def test_trace_write_failure_latches_closed() -> None:
     h.gate.logger = DecisionLogger()
     decision = h.decide(grant)
     assert decision.reason == "audit_unavailable"
+
+
+def test_safety_denial_trace_preserves_original_proposal() -> None:
+    from safeagentl import Constraint, ConstraintEngine, EnforcementMode, SafetyStack
+
+    h = Harness()
+    _, grant = h.worker_grant()
+    h.gate.constraint_engine = ConstraintEngine(
+        [Constraint(field="amount_cents", op="lte", bound=4_000, mode=EnforcementMode.CLIP)]
+    )
+    h.gate.safety_stack = SafetyStack(layers=[lambda action: False])
+    decision = h.decide(grant, 5_000)
+    assert not decision.allowed and decision.reason == "safety_control_triggered"
+    assert decision.trace is not None
+    assert decision.trace.original_action["params"]["amount_cents"] == 5_000
+    assert decision.action["params"]["amount_cents"] == 4_000
+    assert any("safety" in line for line in decision.trace.reasoning)
