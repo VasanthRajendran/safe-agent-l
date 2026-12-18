@@ -31,6 +31,18 @@ which will always be listed here).
   license, and zero runtime dependencies. Test coverage is gated at the
   measured baseline.
 
+### Fixed
+
+- A revocation-store read failure now latches admissions closed
+  permanently instead of denying only the failing request and silently
+  recovering, matching the documented fail-closed claim.
+- Expired execution permits are swept whether consumed or not, so
+  unused permits cannot accumulate without bound. A swept permit
+  presented later reports `permit_not_found`.
+- Refund example now shows the application policy the library does not
+  provide: approved-order binding and a cumulative per-order cap, so
+  repeated under-limit calls and unapproved orders are stopped.
+
 ### Changed
 
 - Documentation wording tightened to match the code: constraint

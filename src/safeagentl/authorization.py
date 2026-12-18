@@ -497,7 +497,10 @@ class Authority:
         with self._lock:
             grant = self._grants[grant_id]
             now = int(self._clock())
-            expired = [pid for pid, item in self._permits.items() if now >= item.expires_at and item.consumed]
+            # Sweep every expired permit, consumed or not, so unused
+            # permits cannot accumulate without bound. A swept permit
+            # later presented to execute() reports permit_not_found.
+            expired = [pid for pid, item in self._permits.items() if now >= item.expires_at]
             for pid in expired:
                 del self._permits[pid]
             if permit_id in self._permits:
@@ -519,6 +522,8 @@ class Authority:
         with self._lock:
             denial = self._admission_denial(permit_id, credential)
             if denial is not None:
+                if denial is AuthzReason.PERMIT_EXPIRED:
+                    self._permits.pop(permit_id, None)
                 self._record_dispatch_denied(permit_id, denial)
                 return ExecutionResult("denied", permit_id, denial.value)
             permit = self._permits[permit_id]
@@ -703,6 +708,11 @@ class Authority:
             try:
                 revoked = self._revocations.is_revoked(item.grant_id)
             except Exception:
+                # A revocation store that cannot be read means revocation
+                # state is unknown. Latch admissions closed permanently:
+                # recovering silently would admit actions whose revocation
+                # status was never verified.
+                self._closed = True
                 return AuthzReason.REVOCATION_UNAVAILABLE
             if revoked:
                 return AuthzReason.REVOKED if item.grant_id == grant.grant_id else AuthzReason.ANCESTOR_REVOKED

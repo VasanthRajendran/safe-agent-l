@@ -430,3 +430,53 @@ def test_safety_denial_trace_preserves_original_proposal() -> None:
     assert decision.trace.original_action["params"]["amount_cents"] == 5_000
     assert decision.action["params"]["amount_cents"] == 4_000
     assert any("safety" in line for line in decision.trace.reasoning)
+
+
+def test_revocation_store_read_error_latches_closed_after_recovery() -> None:
+    """Regression: a store read failure must latch, not silently recover."""
+
+    class FlakyStore:
+        def __init__(self) -> None:
+            self.broken = True
+            self.revoked: set = set()
+
+        def is_revoked(self, grant_id: str) -> bool:
+            if self.broken:
+                raise RuntimeError("store down")
+            return grant_id in self.revoked
+
+        def revoke(self, grant_id: str) -> None:
+            self.revoked.add(grant_id)
+
+    store = FlakyStore()
+    store.broken = False
+    h = Harness(revocations=store)
+    _, grant = h.worker_grant()
+    store.broken = True
+    decision = h.decide(grant)
+    assert decision.reason == "revocation_unavailable"
+    store.broken = False  # store recovers
+    decision = h.decide(grant)
+    assert not decision.allowed
+    assert decision.reason == "audit_unavailable"  # latched, not recovered
+    assert h.executed == []
+
+
+def test_expired_unused_permits_are_swept() -> None:
+    """Regression: expired permits must not accumulate without bound."""
+    h = Harness()
+    _, grant = h.worker_grant()
+    permit_ids = []
+    for _ in range(20):
+        decision = h.decide(grant)
+        assert decision.permit_id is not None
+        permit_ids.append(decision.permit_id)
+    assert len(h.authority._permits) == 20
+    h.clock.now = NOW + 31  # all permits expired (30s TTL)
+    fresh = h.authority.issue_credential("worker")
+    decision = h.decide(grant, credential=fresh)  # issuing sweeps expired
+    assert decision.allowed
+    assert len(h.authority._permits) == 1
+    result = h.gate.execute(permit_ids[0], credential=fresh)
+    assert result.status == "denied" and result.reason == "permit_not_found"
+    assert h.executed == []

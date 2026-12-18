@@ -29,7 +29,25 @@ def main() -> List[str]:
     lines: List[str] = []
     executed: List[Dict[str, Any]] = []
 
+    # Application policy the library does NOT provide, shown honestly:
+    # grants carry per-call limits only and do not bind an order or a
+    # customer. The host application must enforce both. Here the handler
+    # checks the order against an approved-order table (order -> customer
+    # and cumulative refund cap) and keeps a running total, so repeated
+    # under-limit calls cannot accumulate past the order's cap.
+    approved_orders = {"order:123": {"customer_id": "customer:7", "cap_cents": 6_000}}
+    refunded_by_order: Dict[str, int] = {}
+
     def refund_handler(params: Dict[str, Any]) -> Dict[str, Any]:
+        order = approved_orders.get(params["order_id"])
+        if order is None:
+            raise ValueError(f"order not approved for refund: {params['order_id']}")
+        total = refunded_by_order.get(params["order_id"], 0) + params["amount_cents"]
+        if total > order["cap_cents"]:
+            raise ValueError(
+                f"cumulative refund {total} exceeds order cap {order['cap_cents']}"
+            )
+        refunded_by_order[params["order_id"]] = total
         executed.append(dict(params))
         return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
 
@@ -81,10 +99,10 @@ def main() -> List[str]:
         )
         gate = SafeAgent("refund-gateway", authorization=authority)
 
-        def propose(amount: int) -> Any:
+        def propose(amount: int, order_id: str = "order:123") -> Any:
             return lambda _: {
                 "operation": "refund.issue",
-                "params": {"amount_cents": amount, "order_id": "order:123"},
+                "params": {"amount_cents": amount, "order_id": order_id},
             }
 
         decision = gate.decide({}, propose(5_000), credential=worker_cred, grant_id=worker_grant.grant_id)
@@ -92,6 +110,28 @@ def main() -> List[str]:
         assert decision.permit_id is not None
         result = gate.execute(decision.permit_id, credential=worker_cred)
         lines.append(f"refund 5000 execution status={result.status} executed={len(executed)}")
+
+        # Accumulation: a second under-limit refund would pass the grant's
+        # per-call limit, but the application cumulative cap stops it.
+        repeat = gate.decide({}, propose(5_000), credential=worker_cred, grant_id=worker_grant.grant_id)
+        assert repeat.permit_id is not None
+        repeat_result = gate.execute(repeat.permit_id, credential=worker_cred)
+        lines.append(
+            f"repeat refund 5000 execution status={repeat_result.status} "
+            f"reason={repeat_result.reason} executed={len(executed)}"
+        )
+
+        # Order binding: the grant does not name an order, so an unapproved
+        # order passes authorization and is stopped by application policy.
+        wrong_order = gate.decide(
+            {}, propose(1_000, "order:999"), credential=worker_cred, grant_id=worker_grant.grant_id
+        )
+        assert wrong_order.permit_id is not None
+        wrong_result = gate.execute(wrong_order.permit_id, credential=worker_cred)
+        lines.append(
+            f"unapproved order refund execution status={wrong_result.status} "
+            f"reason={wrong_result.reason} executed={len(executed)}"
+        )
 
         injected = gate.decide({}, propose(90_000), credential=worker_cred, grant_id=worker_grant.grant_id)
         lines.append(f"injected refund 90000 allowed={injected.allowed} reason={injected.reason}")

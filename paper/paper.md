@@ -20,22 +20,27 @@ bibliography: paper.bib
 
 # Summary
 
-`safe-agent-l` is a small, dependency-free Python library that implements
-SAFE-AGENT-L, a governance framework for autonomous AI agent systems built
-around four architectural invariants: (1) legal compliance by design, where
-an agent's action space is restricted so that impermissible outputs cannot
-be produced; (2) explainability, where every autonomous decision is logged
-as a complete, reconstructable trace; (3) defense-in-depth safety controls,
-where independent safety layers and a circuit breaker ensure no single
-point of failure lets an unsafe action reach production; and (4)
-network-aware resilience, where these controls keep functioning under
-network delay, message loss, or partition. The library provides one module
-per pillar (`constraints`, `explainability`, `safety`, `network`) plus a
+`safe-agent-l` is a small, dependency-free Python library for runtime
+enforcement in autonomous AI agent systems, built around four controls:
+(1) constraint enforcement, where machine-readable policy rules reject or
+clip actions outside configured bounds before they execute; (2)
+explainability, where every decision is logged as a complete,
+reconstructable trace; (3) defense-in-depth safety controls, where
+independent safety layers and a circuit breaker reduce the chance that a
+single failed check lets an unsafe action reach production; and (4)
+network-aware resilience, where these controls fail closed under network
+delay, message loss, or partition. The library provides one module per
+control (`constraints`, `explainability`, `safety`, `network`) plus a
 `SafeAgent` orchestrator that composes them into a single decision
-pipeline, and includes a self-assessment helper against three conformance
-levels (minimum, recommended, exemplary). The package ships with a
-48-test pytest suite and an end-to-end example wiring all four pillars
-around a simulated pricing agent.
+pipeline. An optional authorization layer adds authority-issued
+credentials, narrower-only delegation of grants, execution-time
+revocation, one-use execution permits, and hash-chained
+HMAC-authenticated receipts, enforced in-process on the `execute()` path.
+It does not guarantee legal or regulatory compliance, and it carries no
+conformance claim against any standard. The package ships with a pytest
+suite covering the controls, the authorization layer, and a self-authored
+attack corpus, plus end-to-end examples around simulated pricing and
+refund agents.
 
 # Statement of need
 
@@ -72,7 +77,17 @@ defense-in-depth principles from systems safety engineering
 priority router for safety-critical control signals, a
 timeout-to-safe-default wrapper that fails closed rather than open, and a
 partition-tolerant policy cache that keeps enforcing the last-known-good
-policy through a network partition and resynchronizes afterward.
+policy through a network partition and resynchronizes afterward. An
+optional authorization layer adds bounded delegation: authority-issued
+credentials, grants delegable only narrower (at most two edges),
+revocation rechecked at execution admission, one-use permits bound to
+registered handlers, and hash-chained HMAC-authenticated receipts.
+Its limits are stated plainly: enforcement is in-process on the
+`execute()` path, limits are per call rather than cumulative, bearer
+credentials can be stolen and impersonate until expiry, and a
+receipt-key holder can rewrite the chain. The attack corpus shipped
+with the library is self-authored and demonstrates consistency with
+the stated threat model, not independent security.
 
 The intended audience is researchers studying AI agent governance and
 practitioners building or evaluating autonomous agent systems who need a
