@@ -758,8 +758,12 @@ def _params_reason(
         if type(params[name]) is not param_type:
             return AuthzReason.INVALID_PARAMS
     for name, limit in limits.items():
-        if name not in declared:
-            continue  # limit applies only to operations declaring this param
+        if declared.get(name) is not int:
+            # Limits are integer ceilings; they apply only where the
+            # operation declares that parameter as int. This must match
+            # delegation attenuation exactly, or a child could perform an
+            # action its parent cannot (mixed-type parameter names).
+            continue
         if name not in params:
             return AuthzReason.INVALID_PARAMS
         value = params[name]
