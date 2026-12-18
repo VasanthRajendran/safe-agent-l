@@ -11,11 +11,34 @@ which will always be listed here).
 
 ### Added
 
+- Optional delegation/authorization layer (`safeagentl.authorization`,
+  `safeagentl.receipts`): authority-issued short-lived bearer credentials,
+  grants with exact operations and per-call integer limits, narrower-only
+  delegation (at most two edges), ancestor revocation rechecked at
+  execution admission, one-use execution permits bound to registered
+  handlers, and hash-chained HMAC-authenticated receipts with a verifier.
+  Opt-in and backward compatible; enforced only on `SafeAgent.execute()`
+  inside one trusted process. Per-call limits only (no cumulative
+  budgets), no persistent state, no non-repudiation. See
+  `docs/authorization.md` for the threat model and non-goals.
+- Adversarial test corpus (`tests/test_attacks.py`) asserting denial
+  reason codes and zero handler invocations, plus valid controls.
+- `examples/refund_supervisor.py` end-to-end delegation/revocation demo.
+
 - CI now verifies core compatibility across Python 3.9–3.13 and
   smoke-tests the built wheel and sdist installed into fresh virtual
   environments outside the checkout, checking `py.typed`, the shipped
   license, and zero runtime dependencies. Test coverage is gated at the
   measured baseline.
+
+### Changed
+
+- Documentation wording tightened to match the code: constraint
+  enforcement is described as enforcement at the governed boundary (not
+  "impossible" violations), tamper-evidence is claimed only for verified
+  receipts with stated limits, and `assess_conformance()` is documented
+  as a legacy configuration heuristic, not a conformance assessment.
+
 
 ## [0.3.0] - 2026-10-12
 

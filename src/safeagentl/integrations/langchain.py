@@ -79,6 +79,11 @@ class SafeAgentMiddleware(AgentMiddleware):
         tool_name_field: str = "tool",
     ) -> None:
         super().__init__()
+        if gate.authorization is not None:
+            raise ValueError(
+                "LangChain middleware does not support an authorization-enabled SafeAgent; "
+                "use SafeAgent.decide()/execute() directly so permits are enforced"
+            )
         if not tool_name_field:
             raise ValueError("tool_name_field must not be empty")
         self.gate = gate

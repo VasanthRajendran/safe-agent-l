@@ -7,7 +7,7 @@
 **safe-agent-l** is a Python runtime enforcement library for autonomous AI
 agent systems. It sits between your agent's decision-making — an LLM, a
 reinforcement-learning policy, a rules engine — and the actions that reach
-production, and applies four independent controls at the point of action:
+production, and applies these controls at the point of action:
 
 1. **Constraint enforcement** — machine-readable policy rules (price floors,
    allowlisted tools, quantity ceilings) reject or clip impermissible actions
@@ -21,6 +21,12 @@ production, and applies four independent controls at the point of action:
 4. **Fail-closed resilience** — guardrail checks that time out default to
    *deny*, and last-known-good policy stays enforced through network
    degradation and partitions, resynchronizing on recovery.
+5. **Optional delegation and authorization** — authority-issued
+   credentials, grants that can be delegated narrower but never wider
+   (at most two edges), revocation checked again at execution, one-use
+   execution permits, and hash-chained HMAC-authenticated receipts.
+   Enforced only on the `execute()` path, inside one trusted process.
+   See [docs/authorization.md](docs/authorization.md).
 
 The core library is pure Python with **zero runtime dependencies**, is fully
 typed (`py.typed`), and wraps any agent that can express an action as a
@@ -77,6 +83,12 @@ Be clear-eyed about what a library can and cannot do:
   [docs/security.md](docs/security.md)).
 - **The anomaly detector is a statistical baseline**, not a substitute for
   domain-specific safety checks.
+- **Authorization limits are per call, not cumulative.** Repeated
+  authorized calls can accumulate unlimited total cost. Credentials are
+  bearer tokens: a stolen credential impersonates until it expires.
+  Receipts detect modification without the receipt key; tail truncation
+  needs an independently retained head, and a key holder can rewrite the
+  chain. Legacy decision traces are unsigned.
 - **This is not legal advice** and carries no certification against any
   standard or regulation.
 
@@ -167,6 +179,7 @@ tool-calling gates, workflow guardrails, and audit-log export, and
 - [`examples/pricing_agent.py`](examples/pricing_agent.py) — pricing agent with all four pillars, including timeout and partition handling
 - [`examples/tool_approval_gate.py`](examples/tool_approval_gate.py) — approval gate for a tool-calling agent, with audit-log export
 - [`examples/generic_agent_guard.py`](examples/generic_agent_guard.py) — generic tool-calling agent example with allowed and denied operations
+- [`examples/refund_supervisor.py`](examples/refund_supervisor.py) — bounded delegation, revocation mid-run, and receipt verification
 
 The LangChain adapter provides sync and async middleware that intercepts tool
 calls immediately before execution. See the
@@ -181,6 +194,8 @@ calls immediately before execution. See the
 | Defense-in-depth safety | `safeagentl.safety` | `AnomalyDetector`, `CircuitBreaker`, `SafetyStack` |
 | Fail-closed resilience | `safeagentl.network` | `PriorityRouter`, `TimeoutToSafeDefault`, `PartitionTolerantCache` |
 | Orchestration | `safeagentl.agent` | `SafeAgent`, `Decision`, `ConformanceLevel` |
+| Delegation/authorization (optional) | `safeagentl.authorization` | `Authority`, `GrantSpec`, `Operation`, `Principal` |
+| Receipts | `safeagentl.receipts` | `JsonlReceiptSink`, `verify_receipts`, `read_receipts` |
 | LangChain adapter | `safeagentl.integrations.langchain` | `SafeAgentMiddleware` |
 
 Full reference: [docs/api.md](docs/api.md). Concepts and design rationale:
