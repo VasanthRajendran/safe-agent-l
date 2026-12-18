@@ -1,9 +1,10 @@
-"""Pillar 1 — Legal Compliance by Design.
+"""Constraint enforcement at the governed boundary.
 
-Invariant: legal and contractual violations must be architecturally
-impossible, not merely discouraged. ``ConstraintEngine`` restricts an
-agent's action space so that impermissible outputs cannot leave the
-system, rather than trusting the agent to choose to follow the rule.
+``ConstraintEngine`` checks proposed actions against configured,
+machine-readable rules and rejects or clips violations before execution,
+rather than trusting the agent to follow prompt-level instructions. This
+enforces only actions routed through the engine; code that bypasses the
+engine is outside its control.
 """
 
 from __future__ import annotations

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .authorization import Authority, Credential, ExecutionResult
+    from .receipts import Receipt
 
 from .constraints import ConstraintEngine, EnforcementResult
 from .explainability import DecisionLogger, DecisionTrace
@@ -20,7 +24,12 @@ from .safety import SafetyCheckResult, SafetyStack
 
 
 class ConformanceLevel(str, Enum):
-    """Assessment levels defined by the proposed standard's scope section."""
+    """Legacy configuration-heuristic labels.
+
+    These describe which optional components are configured. They are not
+    a standards-conformance assessment and establish neither conformance
+    nor legal compliance.
+    """
 
     NONE = "none"
     MINIMUM = "minimum"
@@ -34,6 +43,10 @@ class Decision:
     action: Dict[str, Any]
     trace: Optional[DecisionTrace]
     reason: str = ""
+    # Authorization path only. permit_id is a lookup handle; the authority's
+    # internal record, not this mutable object, establishes what may execute.
+    permit_id: Optional[str] = field(default=None, compare=False)
+    authorization_receipt: Optional["Receipt"] = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         # The returned action is an independent snapshot: mutating it must
@@ -59,6 +72,7 @@ class SafeAgent:
         safety_stack: Optional[SafetyStack] = None,
         policy_cache: Optional[PartitionTolerantCache] = None,
         timeout_guard: Optional[TimeoutToSafeDefault] = None,
+        authorization: Optional["Authority"] = None,
     ) -> None:
         self.agent_id = agent_id
         # NB: deliberately `is not None` rather than `x or Default()` — both
@@ -70,11 +84,15 @@ class SafeAgent:
         self.safety_stack = safety_stack if safety_stack is not None else SafetyStack()
         self.policy_cache = policy_cache
         self.timeout_guard = timeout_guard
+        self.authorization = authorization
 
     def decide(
         self,
         input_state: Dict[str, Any],
         propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+        *,
+        credential: Optional["Credential"] = None,
+        grant_id: Optional[str] = None,
     ) -> Decision:
         """Produce a governed decision for ``input_state`` using ``propose_fn``
         as the underlying (unconstrained) agent policy.
@@ -84,7 +102,23 @@ class SafeAgent:
         audit sink cannot be written, ``TraceWriteError`` propagates
         instead of returning a decision: an allowed decision is never
         returned without its audit record.
+
+        With an ``authorization`` authority configured, ``credential`` and
+        ``grant_id`` are required, the proposed action must be
+        ``{"operation": name, "params": {...}}``, and an allowed decision
+        carries a one-use ``permit_id`` for :meth:`execute`. Without an
+        authority, passing either argument raises instead of silently
+        falling back to the unauthenticated pipeline.
         """
+        if self.authorization is None:
+            if credential is not None or grant_id is not None:
+                from .authorization import AuthorizationConfigurationError
+
+                raise AuthorizationConfigurationError(
+                    "credential/grant_id supplied but no authorization authority is configured"
+                )
+        else:
+            return self._decide_authorized(input_state, propose_fn, credential, grant_id)
         reasoning: List[str] = []
         # Snapshot the input before the proposal step: the proposal function
         # receives its own copy, so it cannot mutate what gets traced.
@@ -166,6 +200,213 @@ class SafeAgent:
         )
         return Decision(allowed=True, action=enforcement.action, trace=trace, reason="")
 
+    def execute(self, permit_id: str, *, credential: Optional["Credential"] = None) -> "ExecutionResult":
+        """Execute a one-use permit from an allowed authorized decision.
+
+        The registered handler receives the approved action snapshot stored
+        by the authority. Editing the returned Decision cannot change what
+        runs. Revocation committed before admission blocks execution; a
+        handler already admitted is not cancelled.
+        """
+        if self.authorization is None:
+            from .authorization import AuthorizationConfigurationError
+
+            raise AuthorizationConfigurationError("execute() requires a configured authorization authority")
+        return self.authorization.execute_permit(permit_id, credential)
+
+    def _decide_authorized(
+        self,
+        input_state: Dict[str, Any],
+        propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+        credential: Optional["Credential"],
+        grant_id: Optional[str],
+    ) -> Decision:
+        from .authorization import AuthzReason
+
+        authority = self.authorization
+        assert authority is not None
+        input_snapshot = copy.deepcopy(input_state)
+        precheck = authority._precheck(credential, grant_id)
+        if not precheck.allowed:
+            assert precheck.reason is not None
+            return self._authz_denial(
+                input_snapshot, precheck.reason, precheck.caller, precheck.grant_chain, None, None
+            )
+        assert grant_id is not None and precheck.caller is not None
+
+        reasoning: List[str] = []
+        try:
+            if self.timeout_guard is not None:
+                proposed, timed_out = self.timeout_guard.run(propose_fn, copy.deepcopy(input_state))
+                if timed_out:
+                    return self._authz_denial(
+                        input_snapshot,
+                        AuthzReason.INVALID_ACTION,
+                        precheck.caller,
+                        precheck.grant_chain,
+                        None,
+                        None,
+                        reason_override="timeout_to_safe_default",
+                    )
+            else:
+                proposed = propose_fn(copy.deepcopy(input_state))
+        except Exception as exc:
+            return self._authz_denial(
+                input_snapshot,
+                AuthzReason.INVALID_ACTION,
+                precheck.caller,
+                precheck.grant_chain,
+                None,
+                None,
+                reason_override=f"proposal_failed:{type(exc).__name__}",
+            )
+
+        parsed = _parse_authorized_action(proposed)
+        if parsed is None:
+            return self._authz_denial(
+                input_snapshot, AuthzReason.INVALID_ACTION, precheck.caller, precheck.grant_chain, None, None
+            )
+        operation_name, params = parsed
+
+        # Grant check before constraint clipping: clipping must never make
+        # an over-grant proposal legal.
+        reason = authority._check_action(grant_id, operation_name, params)
+        if reason is not None:
+            return self._authz_denial(
+                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, params
+            )
+
+        enforcement = self.constraint_engine.enforce(copy.deepcopy(params))
+        reasoning.extend(enforcement.applied_constraints)
+        if not enforcement.allowed:
+            return self._authz_denial(
+                input_snapshot,
+                AuthzReason.INVALID_PARAMS,
+                precheck.caller,
+                precheck.grant_chain,
+                operation_name,
+                params,
+                reason_override="constraint_violation",
+                evidence=enforcement.applied_constraints,
+            )
+        final_params = enforcement.action
+        if not _clip_only_downward(params, final_params):
+            return self._authz_denial(
+                input_snapshot, AuthzReason.ACTION_CHANGED, precheck.caller, precheck.grant_chain,
+                operation_name, params,
+            )
+        reason = authority._check_action(grant_id, operation_name, final_params)
+        if reason is not None:
+            return self._authz_denial(
+                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, final_params,
+                evidence=reasoning, original_params=params,
+            )
+
+        safety_result = self.safety_stack.check(copy.deepcopy(final_params))
+        if not safety_result.safe:
+            return self._authz_denial(
+                input_snapshot,
+                AuthzReason.INVALID_PARAMS,
+                precheck.caller,
+                precheck.grant_chain,
+                operation_name,
+                final_params,
+                reason_override="safety_control_triggered",
+                evidence=reasoning + [f"safety layers denied action: {safety_result.failed_layers}"],
+                original_params=params,
+            )
+
+        action = {"operation": operation_name, "params": dict(final_params)}
+        original_action = {"operation": operation_name, "params": dict(params)}
+        try:
+            trace = self._log(
+                input_snapshot, reasoning, action, reasoning, allowed=True, reason="", original_action=original_action
+            )
+        except Exception:
+            authority.close_on_audit_failure()
+            raise
+        # Permit becomes usable only after trace and decision receipt
+        # succeed; the id is reserved first so the receipt can reference it.
+        permit_id = authority._new_permit_id()
+        receipt = authority._record_decision(
+            allowed=True,
+            reason=None,
+            caller=precheck.caller,
+            grant_chain=precheck.grant_chain,
+            operation_name=operation_name,
+            params=final_params,
+            permit_id=permit_id,
+        )
+        authority._issue_permit(
+            permit_id=permit_id,
+            principal_id=precheck.caller,
+            grant_id=grant_id,
+            operation_name=operation_name,
+            params=final_params,
+            decision_seq=receipt.seq,
+        )
+        return Decision(
+            allowed=True, action=action, trace=trace, reason="",
+            permit_id=permit_id, authorization_receipt=receipt,
+        )
+
+    def _authz_denial(
+        self,
+        input_snapshot: Dict[str, Any],
+        reason: Any,
+        caller: Optional[str],
+        grant_chain: Tuple[str, ...],
+        operation_name: Optional[str],
+        params: Optional[Dict[str, Any]],
+        *,
+        reason_override: Optional[str] = None,
+        evidence: Optional[List[str]] = None,
+        original_params: Optional[Dict[str, Any]] = None,
+    ) -> Decision:
+        authority = self.authorization
+        assert authority is not None
+        reason_text = reason_override if reason_override is not None else str(reason.value)
+        action: Dict[str, Any] = (
+            {"operation": operation_name, "params": dict(params)}
+            if operation_name is not None and params is not None
+            else {}
+        )
+        try:
+            trace = self._log(
+                input_snapshot,
+                list(evidence or []),
+                action,
+                [f"authorization denied: {reason_text}"] + list(evidence or []),
+                allowed=False,
+                reason=reason_text,
+                original_action=(
+                    {"operation": operation_name, "params": dict(original_params)}
+                    if operation_name is not None and original_params is not None
+                    else action
+                ),
+            )
+        except Exception:
+            authority.close_on_audit_failure()
+            raise
+        if authority.receipts.closed:
+            # Latched closed after an audit failure: deny without a receipt,
+            # because no receipt can be written. Documented in README.
+            return Decision(allowed=False, action=action, trace=trace, reason=reason_text)
+        receipt = authority._record_decision(
+            allowed=False,
+            reason=reason_text,
+            caller=caller,
+            grant_chain=grant_chain,
+            operation_name=operation_name,
+            params=params,
+            permit_id=None,
+        )
+        return Decision(
+            allowed=False, action=action, trace=trace, reason=reason_text,
+            permit_id=None, authorization_receipt=receipt,
+        )
+
+
     def _log(
         self,
         input_state: Dict[str, Any],
@@ -190,10 +431,11 @@ class SafeAgent:
         return self.logger.log(trace)
 
     def assess_conformance(self) -> ConformanceLevel:
-        """Self-assess against the draft standard's conformance levels.
+        """Legacy configuration heuristic, kept for compatibility.
 
-        This is a convenience heuristic for development use, not a
-        substitute for third-party conformance assessment.
+        Reports which optional components are configured. It is not a
+        conformance assessment and establishes neither standards
+        conformance nor legal compliance.
         """
         has_constraints = len(self.constraint_engine) > 0
         has_full_logging = self.logger.min_completeness >= 1.0
@@ -207,3 +449,27 @@ class SafeAgent:
         if not has_network_awareness:
             return ConformanceLevel.RECOMMENDED
         return ConformanceLevel.EXEMPLARY
+
+
+def _parse_authorized_action(proposed: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
+    if not isinstance(proposed, Mapping) or set(proposed.keys()) != {"operation", "params"}:
+        return None
+    operation = proposed["operation"]
+    params = proposed["params"]
+    if not isinstance(operation, str) or not isinstance(params, Mapping):
+        return None
+    return operation, dict(params)
+
+
+def _clip_only_downward(proposed: Dict[str, Any], final: Dict[str, Any]) -> bool:
+    """Constraints may clip integer params downward; everything else exact."""
+    if set(proposed.keys()) != set(final.keys()):
+        return False
+    for name, value in proposed.items():
+        final_value = final[name]
+        if type(value) is int and type(final_value) is int:
+            if final_value > value:
+                return False
+        elif final_value != value or type(final_value) is not type(value):
+            return False
+    return True

@@ -1,18 +1,36 @@
-"""safe-agent-l: a Python runtime enforcement library for governed
-autonomous AI agent systems, implementing the four SAFE-AGENT-L controls.
+"""safe-agent-l: runtime enforcement between an agent's decision and action.
 
-One control per module:
+Modules:
 
-* :mod:`safeagentl.constraints`     — constraint enforcement (legal compliance by design)
-* :mod:`safeagentl.explainability`  — auditable decision traces
-* :mod:`safeagentl.safety`          — defense-in-depth safety controls
-* :mod:`safeagentl.network`         — fail-closed, network-aware resilience
+* :mod:`safeagentl.constraints`     — constraint enforcement at the governed boundary
+* :mod:`safeagentl.explainability`  — unsigned decision traces
+* :mod:`safeagentl.safety`          — independent safety layers and circuit breaker
+* :mod:`safeagentl.network`         — timeout-to-deny and last-known-good policy
+* :mod:`safeagentl.authorization`   — optional credentials, bounded delegation,
+  revocation, and one-use execution permits (one trusted process)
+* :mod:`safeagentl.receipts`        — hash-chained, HMAC-authenticated receipts
 
-:class:`safeagentl.agent.SafeAgent` composes all four into a single
-decision pipeline.
+:class:`safeagentl.agent.SafeAgent` composes these into a decision pipeline.
+Authorization is opt-in and enforced only on the ``execute()`` path.
 """
 
 from .agent import ConformanceLevel, Decision, SafeAgent
+from .authorization import (
+    Authority,
+    AuthorizationConfigurationError,
+    AuthorizationError,
+    AuthzDenied,
+    AuthzReason,
+    AuthzResult,
+    Credential,
+    ExecutionResult,
+    Grant,
+    GrantSpec,
+    MemoryRevocationStore,
+    Operation,
+    Principal,
+    SigningKeys,
+)
 from .constraints import (
     Constraint,
     ConstraintEngine,
@@ -22,6 +40,15 @@ from .constraints import (
 )
 from .explainability import DecisionLogger, DecisionTrace, TraceIncompleteError, TraceWriteError
 from .network import PartitionTolerantCache, Priority, PriorityRouter, TimeoutToSafeDefault
+from .receipts import (
+    AuditWriteError,
+    InMemoryReceiptSink,
+    JsonlReceiptSink,
+    Receipt,
+    VerificationResult,
+    read_receipts,
+    verify_receipts,
+)
 from .safety import AnomalyDetector, CircuitBreaker, CircuitState, SafetyCheckResult, SafetyStack
 
 __version__ = "0.3.0"
@@ -48,5 +75,26 @@ __all__ = [
     "Priority",
     "TimeoutToSafeDefault",
     "PartitionTolerantCache",
+    "Authority",
+    "AuthorizationConfigurationError",
+    "AuthorizationError",
+    "AuthzDenied",
+    "AuthzReason",
+    "AuthzResult",
+    "Credential",
+    "ExecutionResult",
+    "Grant",
+    "GrantSpec",
+    "MemoryRevocationStore",
+    "Operation",
+    "Principal",
+    "SigningKeys",
+    "AuditWriteError",
+    "InMemoryReceiptSink",
+    "JsonlReceiptSink",
+    "Receipt",
+    "VerificationResult",
+    "read_receipts",
+    "verify_receipts",
     "__version__",
 ]

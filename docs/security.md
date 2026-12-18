@@ -19,8 +19,11 @@ adversary it provides:
   the gate.
 - **Fail-closed defaults** — timeouts deny; safety-layer exceptions count
   as failures; an open circuit breaker denies everything.
-- **Tamper-evident recording** — every outcome is traced at a mandatory
-  completeness level, to an append-only sink if configured.
+- **Recorded outcomes** — every decision is traced at a mandatory
+  completeness level. Legacy traces are unsigned and are not
+  tamper-evident. The optional authorization path additionally writes
+  hash-chained, HMAC-authenticated receipts; see
+  [authorization.md](authorization.md) for the exact, qualified claim.
 
 ## Trust assumptions
 
@@ -41,18 +44,19 @@ The library trusts:
 
 ## Known boundaries
 
-- **Audit sink integrity**: the JSONL sink is append-only from the
-  library's side, but it is a local file; production deployments should
-  ship it to write-once storage (object lock, log pipeline) if
-  tamper-resistance matters.
+- **Audit sink integrity**: legacy trace sinks are local files with no
+  integrity protection. Receipt files detect modification without the
+  receipt key, but tail truncation needs an independently retained head
+  and a key holder can rewrite the chain. Ship receipts off-host promptly.
 - **Timed-out calls are not killed**: `TimeoutToSafeDefault` fails the
   *decision* closed, but the orphaned callable finishes in its worker
   thread. Keep side effects out of `propose_fn`.
 - **The anomaly detector is statistical**: a patient adversary can shift
   its baseline gradually. Treat it as one layer among several, never the
   only one.
-- **No cryptographic guarantees**: traces are not signed or hash-chained
-  today (see [ROADMAP.md](../ROADMAP.md) for audit-export plans).
+- **No public-verification guarantees**: receipts use symmetric HMAC.
+  There is no non-repudiation, and anyone holding the receipt key can
+  forge records.
 
 ## Deployment recommendations
 
