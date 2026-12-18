@@ -26,25 +26,22 @@ from safeagentl import (
 NOW = 1_800_000_000
 
 
-def main() -> List[str]:
-    lines: List[str] = []
-    executed: List[Dict[str, Any]] = []
+def build_refund_handler(cap_cents: int = 6_000) -> Any:
+    """Application policy the library does NOT provide, shown honestly.
 
-    # Application policy the library does NOT provide, shown honestly:
-    # grants carry per-call limits only and do not bind an order or a
-    # customer. The host application must enforce both. Here the handler
-    # checks the order against an approved-order table (order -> customer
-    # and cumulative refund cap) and keeps a running total, so repeated
-    # under-limit calls cannot accumulate past the order's cap.
-    # Approved-order allowlist only; this does not authenticate a customer.
-    approved_orders = {"order:123": {"cap_cents": 6_000}}
+    Grants carry per-call limits only and do not bind an order. The host
+    application must enforce order binding and accumulation. This handler
+    checks an approved-order allowlist (which does not authenticate a
+    customer) and a cumulative per-order cap, atomically under a lock so
+    concurrent handlers cannot both pass the cap.
+    """
+    approved_orders = {"order:123": {"cap_cents": cap_cents}}
     refunded_by_order: Dict[str, int] = {}
     handler_entries: List[Dict[str, Any]] = []
+    executed: List[Dict[str, Any]] = []
     ledger_lock = threading.Lock()
 
     def refund_handler(params: Dict[str, Any]) -> Dict[str, Any]:
-        # Check, ledger update, and simulated refund are atomic under the
-        # lock; without it concurrent handlers can both pass the cap.
         with ledger_lock:
             handler_entries.append(dict(params))
             order = approved_orders.get(params["order_id"])
@@ -58,6 +55,13 @@ def main() -> List[str]:
             refunded_by_order[params["order_id"]] = total
             executed.append(dict(params))
             return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
+
+    return refund_handler, handler_entries, executed, refunded_by_order
+
+
+def main() -> List[str]:
+    lines: List[str] = []
+    refund_handler, handler_entries, executed, _refunded = build_refund_handler()
 
     keys = SigningKeys.generate()
     with tempfile.TemporaryDirectory() as tmp:

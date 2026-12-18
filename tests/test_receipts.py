@@ -284,7 +284,7 @@ def test_revoke_store_write_failure_fails_closed() -> None:
 
 
 def test_refund_example_cap_is_atomic_under_concurrency() -> None:
-    """Two concurrent under-cap refunds must not both pass the order cap."""
+    """The example's real handler: concurrent refunds cannot both pass the cap."""
     import importlib.util
     import threading
     from pathlib import Path as _Path
@@ -296,40 +296,30 @@ def test_refund_example_cap_is_atomic_under_concurrency() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    # The example's handler is internal; exercise the same pattern via the
-    # library path: concurrent executes against a capped handler.
+    handler, entries, executed, refunded = module.build_refund_handler(cap_cents=6_000)
+
     from authz_helpers import Harness
 
-    cap = 6_000
-    state = {"total": 0, "entries": 0}
-    lock = threading.Lock()
-
-    def capped_handler(params):  # type: ignore[no-untyped-def]
-        with lock:
-            state["entries"] += 1
-            if state["total"] + params["amount_cents"] > cap:
-                raise ValueError("cumulative cap exceeded")
-            state["total"] += params["amount_cents"]
-            return {"ok": True}
-
-    h = Harness(handler=capped_handler)
+    h = Harness(handler=handler)
     _, grant = h.worker_grant()
     permits = []
     for _ in range(2):
         decision = h.decide(grant, 4_000)
         assert decision.permit_id is not None
         permits.append(decision.permit_id)
+    barrier = threading.Barrier(2)
     results = []
 
     def run(permit_id):  # type: ignore[no-untyped-def]
+        barrier.wait(timeout=5)  # force the executions to overlap
         results.append(h.gate.execute(permit_id, credential=h.worker_cred))
 
     threads = [threading.Thread(target=run, args=(pid,)) for pid in permits]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join()
-    statuses = sorted(result.status for result in results)
-    assert statuses == ["raised", "returned"]
-    assert state["total"] == 4_000
-    assert state["entries"] == 2
+        thread.join(timeout=10)
+    assert sorted(result.status for result in results) == ["raised", "returned"]
+    assert len(entries) == 2
+    assert len(executed) == 1
+    assert refunded == {"order:123": 4_000}
