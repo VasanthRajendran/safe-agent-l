@@ -16,7 +16,10 @@ import math
 import operator
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
+
+if TYPE_CHECKING:
+    from .policy import PolicyDocument
 
 
 class EnforcementMode(str, Enum):
@@ -139,13 +142,47 @@ class ConstraintEngine:
     Every enforcement call is retained in :attr:`history` for auditability.
     """
 
-    def __init__(self, constraints: List[Constraint] | None = None) -> None:
+    def __init__(
+        self,
+        constraints: List[Constraint] | None = None,
+        policy_document: Optional["PolicyDocument"] = None,
+    ) -> None:
+        if constraints and policy_document is not None:
+            raise ValueError(
+                "pass either constraints or policy_document, not both: a "
+                "document-bound engine enforces exactly its document"
+            )
         self._constraints: Dict[str, List[Constraint]] = {}
+        self._policy_document = policy_document
         self.history: List[EnforcementResult] = []
+        if policy_document is not None:
+            for constraint in policy_document.constraints():
+                self._constraints.setdefault(constraint.field, []).append(constraint)
         for constraint in constraints or []:
             self.add_constraint(constraint)
 
+    @property
+    def policy_document(self) -> Optional["PolicyDocument"]:
+        """The immutable document this engine is bound to, if any."""
+        return self._policy_document
+
+    @property
+    def constraints(self) -> Tuple[Constraint, ...]:
+        """Every registered constraint, grouped by field in registration order."""
+        return tuple(
+            constraint
+            for field_constraints in self._constraints.values()
+            for constraint in field_constraints
+        )
+
     def add_constraint(self, constraint: Constraint) -> None:
+        if self._policy_document is not None:
+            raise InvalidConstraintError(
+                f"this engine is bound to immutable policy document "
+                f"{self._policy_document.identity}; adding a constraint "
+                "would make its policy identity false. Build a new "
+                "document and engine to change policy."
+            )
         self._constraints.setdefault(constraint.field, []).append(constraint)
 
     def constraints_for(self, field_name: str) -> List[Constraint]:
@@ -155,14 +192,17 @@ class ConstraintEngine:
     def policy_identity(self) -> str:
         """A stable identity for the configured policy (the constraint set).
 
-        Derived from a canonical rendering of every registered constraint, so
-        two engines with the same configuration share an identity and any
-        configuration change produces a different one. Decision traces carry
-        this identity so an auditor can tell which policy governed a decision.
-        (Full policy documents with their own ids/digests arrive with the
-        declarative-policy work in Phase A; this identifies the in-code
-        configuration until then.)
+        For an engine bound to a
+        :class:`~safeagentl.policy.PolicyDocument`, this is the document's
+        identity (``<policy_id>@<version>#sha256:<digest>``). Otherwise it
+        is derived from a canonical rendering of every registered
+        constraint, so two engines with the same configuration share an
+        identity and any configuration change produces a different one.
+        Decision traces carry this identity so an auditor can tell which
+        policy governed a decision.
         """
+        if self._policy_document is not None:
+            return self._policy_document.identity
 
         def canonical_bound(bound: Any) -> Any:
             if isinstance(bound, (set, frozenset)):

@@ -1,0 +1,615 @@
+"""Validated, immutable policy documents (declarative policies, schema 1).
+
+A :class:`PolicyDocument` is the declarative form of a
+:class:`~safeagentl.constraints.ConstraintEngine` configuration: a named,
+versioned set of rules with stable rule IDs that can be reviewed, diffed,
+and identified outside code. Every document has a canonical JSON rendering
+and a SHA-256 digest over it, so two documents are the same policy if and
+only if their digests match, and decision traces can name exactly which
+policy governed a decision (see
+:attr:`~safeagentl.constraints.ConstraintEngine.policy_identity`).
+
+Scope limits, stated plainly:
+
+* This module validates documents that are already parsed Python mappings
+  (:meth:`PolicyDocument.from_dict`) or built in code. Strict loading from
+  JSON text/files (duplicate-key and non-finite rejection, size limits) is
+  separate work; nothing here reads files or parses text.
+* The digest is an *identity*, not a signature. Anyone can recompute it, so
+  it detects accidental drift and names a policy exactly; it does not prove
+  who authored the document. Authenticity needs signing or anchoring the
+  digest somewhere trusted, outside this module.
+* In schema 1 a rule's ``field`` is a literal top-level action key. Nested
+  field paths are not interpreted.
+* Bounds must be JSON values (``None``, bool, int, finite float, str, list,
+  or dict with string keys), because a document must survive canonical JSON
+  rendering byte-for-byte. In-code constraints with non-JSON bounds (sets,
+  custom objects) cannot be expressed as documents.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Dict, List, Optional, Tuple
+
+from .constraints import Constraint, ConstraintEngine, EnforcementMode, InvalidConstraintError
+
+#: The policy-document schema version this release reads and writes.
+POLICY_SCHEMA_VERSION = 1
+
+_SUPPORTED_SCHEMA_VERSIONS = (1,)
+
+# IDs are deliberately boring: they end up in traces, diffs, and URLs, so
+# they must not carry whitespace or shell/markup surprises. 128 chars max.
+_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+_OPERATORS = frozenset({"gte", "lte", "gt", "lt", "eq", "in", "not_in"})
+_ORDERING_OPERATORS = frozenset({"gte", "lte", "gt", "lt"})
+_MEMBERSHIP_OPERATORS = frozenset({"in", "not_in"})
+
+_RULE_KEYS = frozenset({"rule_id", "field", "op", "bound", "mode", "reason", "required"})
+_RULE_REQUIRED_KEYS = ("rule_id", "field", "op", "bound")
+_DOCUMENT_KEYS = frozenset({"policy_id", "version", "schema_version", "rules", "description"})
+_DOCUMENT_REQUIRED_KEYS = ("policy_id", "version", "schema_version", "rules")
+
+
+class PolicyValidationError(ValueError):
+    """Raised when a policy document or rule is malformed or contradictory.
+
+    ``path`` locates the offending value inside the document (for example
+    ``"rules[2].bound"``) when one is known; it is also prefixed to the
+    message so the string form is self-contained.
+    """
+
+    def __init__(self, message: str, path: str = "") -> None:
+        self.path = path
+        super().__init__(f"{path}: {message}" if path else message)
+
+
+def _fail(message: str, path: str) -> PolicyValidationError:
+    return PolicyValidationError(message, path)
+
+
+def _validate_id(value: Any, path: str, label: str) -> str:
+    if not isinstance(value, str) or not _ID_PATTERN.match(value):
+        raise _fail(
+            f"{label} must be a string matching {_ID_PATTERN.pattern} "
+            f"(letters, digits, '.', '_', '-'; max 128 chars), got {value!r}",
+            path,
+        )
+    return value
+
+
+def _freeze_json(value: Any, path: str) -> Any:
+    """Validate ``value`` is a JSON value and return an immutable copy.
+
+    Lists become tuples and mappings become read-only mapping proxies, so a
+    validated document cannot be mutated through a reference the caller
+    kept. Non-finite floats are rejected: JSON has no NaN/Infinity, and a
+    bound that cannot be rendered canonically cannot be digested honestly.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _fail(f"non-finite number {value!r} is not a JSON value", path)
+        return value + 0.0  # normalize -0.0 so equal bounds digest equally
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_json(item, f"{path}[{index}]") for index, item in enumerate(value))
+    if isinstance(value, Mapping):
+        frozen: Dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _fail(f"object keys must be strings, got {key!r}", path)
+            frozen[key] = _freeze_json(item, f"{path}.{key}" if path else key)
+        return MappingProxyType(frozen)
+    raise _fail(
+        f"value of type {type(value).__name__} is not a JSON value "
+        "(allowed: null, bool, int, finite float, str, list, object with string keys)",
+        path,
+    )
+
+
+def _thaw_json(value: Any) -> Any:
+    """Inverse of :func:`_freeze_json`: a fresh, mutable deep copy."""
+    if isinstance(value, tuple):
+        return [_thaw_json(item) for item in value]
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(item) for key, item in value.items()}
+    return value
+
+
+def _canonical_json(value: Any) -> str:
+    """Canonical JSON: sorted object keys, no insignificant whitespace.
+
+    Array order is preserved (rule order is part of a policy's meaning:
+    clipping applies in order), so reordering rules changes the digest.
+    Rendered with ``ensure_ascii=False``; digests are taken over the UTF-8
+    encoding of this string.
+    """
+    return json.dumps(
+        _thaw_json(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+
+
+def _validate_bound(op: str, bound: Any, path: str) -> None:
+    """Operator-specific bound shape checks, on the frozen bound."""
+    if op in _ORDERING_OPERATORS:
+        if isinstance(bound, bool) or not isinstance(bound, (int, float, str)):
+            raise _fail(
+                f"operator '{op}' needs a numeric or string bound, got {bound!r}",
+                path,
+            )
+        if isinstance(bound, str) and not bound:
+            raise _fail(f"operator '{op}' needs a non-empty string bound", path)
+    elif op in _MEMBERSHIP_OPERATORS:
+        if not isinstance(bound, tuple):
+            raise _fail(
+                f"operator '{op}' needs a list bound (a string bound would "
+                f"silently become a substring check), got {bound!r}",
+                path,
+            )
+        if not bound:
+            raise _fail(f"operator '{op}' needs a non-empty list bound", path)
+        rendered = [_canonical_json(item) for item in bound]
+        if len(set(rendered)) != len(rendered):
+            raise _fail(f"operator '{op}' bound contains duplicate entries", path)
+    # "eq" accepts any JSON value, including null and containers.
+
+
+@dataclass(frozen=True)
+class PolicyRule:
+    """One immutable rule in a policy document, with a stable ``rule_id``.
+
+    ``bound`` is deep-frozen at construction (lists become tuples, dicts
+    become read-only mappings); use :meth:`to_dict` or :meth:`to_constraint`
+    for mutable copies. ``mode`` accepts an
+    :class:`~safeagentl.constraints.EnforcementMode` or its string value
+    (``"reject"`` / ``"clip"``); clipping restrictions match
+    :class:`~safeagentl.constraints.Constraint` exactly.
+    """
+
+    rule_id: str
+    field: str
+    op: str
+    bound: Any
+    mode: EnforcementMode = EnforcementMode.REJECT
+    reason: str = ""
+    required: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_id(self.rule_id, "rule_id", "rule_id")
+        if (
+            not isinstance(self.field, str)
+            or not self.field
+            or self.field.strip() != self.field
+            or "\x00" in self.field
+        ):
+            raise _fail(
+                f"field must be a non-empty string without surrounding "
+                f"whitespace, got {self.field!r}",
+                "field",
+            )
+        if not isinstance(self.op, str) or self.op not in _OPERATORS:
+            raise _fail(
+                f"unknown operator {self.op!r}; valid operators: {sorted(_OPERATORS)}",
+                "op",
+            )
+        mode = self.mode
+        if isinstance(mode, str) and not isinstance(mode, EnforcementMode):
+            try:
+                mode = EnforcementMode(mode)
+            except ValueError:
+                raise _fail(
+                    f"unknown mode {mode!r}; valid modes: "
+                    f"{sorted(member.value for member in EnforcementMode)}",
+                    "mode",
+                ) from None
+        if not isinstance(mode, EnforcementMode):
+            raise _fail(f"mode must be an EnforcementMode or its value, got {mode!r}", "mode")
+        object.__setattr__(self, "mode", mode)
+        if not isinstance(self.reason, str):
+            raise _fail(f"reason must be a string, got {self.reason!r}", "reason")
+        if type(self.required) is not bool:
+            raise _fail(f"required must be a bool, got {self.required!r}", "required")
+        frozen_bound = _freeze_json(self.bound, "bound")
+        _validate_bound(self.op, frozen_bound, "bound")
+        object.__setattr__(self, "bound", frozen_bound)
+        # Reuse Constraint's own validation (notably strict-operator +
+        # CLIP) so a document can never express a rule the engine would
+        # refuse to enforce.
+        try:
+            Constraint(
+                field=self.field,
+                op=self.op,
+                bound=_thaw_json(frozen_bound),
+                mode=mode,
+                reason=self.reason,
+                required=self.required,
+            )
+        except InvalidConstraintError as exc:
+            raise _fail(str(exc), "op") from exc
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The rule as a plain JSON-compatible dict (a fresh deep copy)."""
+        return {
+            "rule_id": self.rule_id,
+            "field": self.field,
+            "op": self.op,
+            "bound": _thaw_json(self.bound),
+            "mode": self.mode.value,
+            "reason": self.reason,
+            "required": self.required,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "PolicyRule":
+        """Build a rule from a parsed mapping, rejecting unknown keys."""
+        return cls._from_dict(data, path="")
+
+    @classmethod
+    def _from_dict(cls, data: Any, path: str) -> "PolicyRule":
+        if not isinstance(data, Mapping):
+            raise _fail(f"rule must be an object, got {type(data).__name__}", path or "rule")
+        unknown = sorted(set(data) - _RULE_KEYS, key=str)
+        if unknown:
+            raise _fail(f"unknown rule keys: {unknown}", path)
+        for key in _RULE_REQUIRED_KEYS:
+            if key not in data:
+                raise _fail(f"missing required key '{key}'", f"{path}.{key}" if path else key)
+        try:
+            return cls(
+                rule_id=data["rule_id"],
+                field=data["field"],
+                op=data["op"],
+                bound=data["bound"],
+                mode=data.get("mode", EnforcementMode.REJECT),
+                reason=data.get("reason", ""),
+                required=data.get("required", False),
+            )
+        except PolicyValidationError as exc:
+            if path and exc.path:
+                raise PolicyValidationError(str(exc).split(": ", 1)[-1], f"{path}.{exc.path}") from exc
+            raise
+
+    def to_constraint(self) -> Constraint:
+        """The enforceable constraint for this rule (bound deep-copied)."""
+        return Constraint(
+            field=self.field,
+            op=self.op,
+            bound=_thaw_json(self.bound),
+            mode=self.mode,
+            reason=self.reason,
+            required=self.required,
+        )
+
+    def canonical_json(self) -> str:
+        return _canonical_json(self.to_dict())
+
+    def __hash__(self) -> int:
+        return hash(self.canonical_json())
+
+
+def _bound_category(bound: Any) -> Optional[str]:
+    if isinstance(bound, bool):
+        return None
+    if isinstance(bound, (int, float)):
+        return "number"
+    if isinstance(bound, str):
+        return "string"
+    return None
+
+
+def _check_contradictions(rules: Tuple[PolicyRule, ...]) -> None:
+    """Reject rule sets whose action space is provably empty for a field.
+
+    This is a configuration check, not a satisfiability solver: it catches
+    inverted/strict-touching ordering bounds, incomparable ordering bound
+    types, conflicting equality bounds, and equality/membership
+    combinations no value can satisfy. Anything it cannot prove empty is
+    left to enforcement, which fails closed per decision.
+    """
+    by_field: Dict[str, List[PolicyRule]] = {}
+    for rule in rules:
+        by_field.setdefault(rule.field, []).append(rule)
+
+    for field_name, field_rules in by_field.items():
+        ordering = [rule for rule in field_rules if rule.op in _ORDERING_OPERATORS]
+        categories = {_bound_category(rule.bound) for rule in ordering}
+        if len(categories) > 1:
+            ids = ", ".join(rule.rule_id for rule in ordering)
+            raise _fail(
+                f"rules {ids} on field '{field_name}' mix numeric and string "
+                "ordering bounds, which can never be compared",
+                "rules",
+            )
+
+        lowers = [rule for rule in ordering if rule.op in ("gte", "gt")]
+        uppers = [rule for rule in ordering if rule.op in ("lte", "lt")]
+        if lowers and uppers:
+            # The binding lower bound is the largest value; at a tie the
+            # strict rule binds. Mirror image for the upper bound.
+            lower = max(lowers, key=lambda rule: (rule.bound, rule.op == "gt"))
+            upper = min(uppers, key=lambda rule: (rule.bound, rule.op != "lt"))
+            if lower.bound > upper.bound or (
+                lower.bound == upper.bound and (lower.op == "gt" or upper.op == "lt")
+            ):
+                raise _fail(
+                    f"rules '{lower.rule_id}' and '{upper.rule_id}' on field "
+                    f"'{field_name}' leave no satisfying value "
+                    f"({lower.field} {lower.op} {lower.bound!r} and "
+                    f"{upper.field} {upper.op} {upper.bound!r})",
+                    "rules",
+                )
+
+        eq_rules = [rule for rule in field_rules if rule.op == "eq"]
+        eq_rendered = {_canonical_json(rule.bound) for rule in eq_rules}
+        if len(eq_rendered) > 1:
+            ids = ", ".join(rule.rule_id for rule in eq_rules)
+            raise _fail(
+                f"rules {ids} on field '{field_name}' demand conflicting "
+                "equality values",
+                "rules",
+            )
+
+        for eq_rule in eq_rules:
+            for rule in ordering:
+                if _bound_category(eq_rule.bound) != _bound_category(rule.bound):
+                    raise _fail(
+                        f"rule '{eq_rule.rule_id}' fixes field '{field_name}' to "
+                        f"{eq_rule.bound!r}, which rule '{rule.rule_id}' "
+                        f"({rule.op} {rule.bound!r}) can never compare against",
+                        "rules",
+                    )
+                if not rule.to_constraint().is_satisfied(_thaw_json(eq_rule.bound)):
+                    raise _fail(
+                        f"rule '{eq_rule.rule_id}' fixes field '{field_name}' to "
+                        f"{eq_rule.bound!r}, which violates rule '{rule.rule_id}' "
+                        f"({rule.op} {rule.bound!r})",
+                        "rules",
+                    )
+            for rule in field_rules:
+                if rule.op in _MEMBERSHIP_OPERATORS:
+                    members = {_canonical_json(item) for item in rule.bound}
+                    inside = _canonical_json(eq_rule.bound) in members
+                    if (rule.op == "in" and not inside) or (rule.op == "not_in" and inside):
+                        raise _fail(
+                            f"rule '{eq_rule.rule_id}' fixes field '{field_name}' to "
+                            f"{eq_rule.bound!r}, which rule '{rule.rule_id}' "
+                            f"({rule.op} ...) excludes",
+                            "rules",
+                        )
+
+        in_rules = [rule for rule in field_rules if rule.op == "in"]
+        not_in_rules = [rule for rule in field_rules if rule.op == "not_in"]
+        for in_rule in in_rules:
+            allowed = {_canonical_json(item) for item in in_rule.bound}
+            for not_in_rule in not_in_rules:
+                allowed -= {_canonical_json(item) for item in not_in_rule.bound}
+            if not allowed:
+                raise _fail(
+                    f"rule '{in_rule.rule_id}' on field '{field_name}' allows only "
+                    "values that not_in rules exclude",
+                    "rules",
+                )
+
+
+@dataclass(frozen=True)
+class PolicyDocument:
+    """A validated, immutable, versioned set of policy rules.
+
+    ``policy_id`` names the policy, ``version`` is a positive integer the
+    author increments on every change (monotonic by convention; ordering
+    semantics belong to whoever publishes versions), and
+    ``schema_version`` is the document format version, currently
+    :data:`POLICY_SCHEMA_VERSION`. ``rules`` must contain at least one
+    rule: an empty document would silently allow everything, so it is a
+    validation error rather than a valid allow-all policy. Rule IDs must
+    be unique within the document and are the stable handle traces and
+    reviews refer to; renaming a rule is a policy change and changes the
+    digest.
+
+    Instances are deeply immutable and hashable. Equality is by content:
+    two documents built from equal mappings are equal and share a digest.
+    """
+
+    policy_id: str
+    version: int
+    rules: Tuple[PolicyRule, ...]
+    schema_version: int = POLICY_SCHEMA_VERSION
+    description: str = ""
+
+    def __post_init__(self) -> None:
+        _validate_id(self.policy_id, "policy_id", "policy_id")
+        if type(self.version) is not int or self.version < 1:
+            raise _fail(
+                f"version must be a positive integer, got {self.version!r}",
+                "version",
+            )
+        if type(self.schema_version) is not int or self.schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
+            raise _fail(
+                f"unsupported schema_version {self.schema_version!r}; "
+                f"supported: {list(_SUPPORTED_SCHEMA_VERSIONS)}",
+                "schema_version",
+            )
+        if not isinstance(self.description, str):
+            raise _fail(f"description must be a string, got {self.description!r}", "description")
+        if isinstance(self.rules, (str, bytes)) or not isinstance(self.rules, Sequence):
+            raise _fail("rules must be a list of rules", "rules")
+        rules: List[PolicyRule] = []
+        for index, rule in enumerate(self.rules):
+            if isinstance(rule, PolicyRule):
+                rules.append(rule)
+            elif isinstance(rule, Mapping):
+                rules.append(PolicyRule._from_dict(rule, path=f"rules[{index}]"))
+            else:
+                raise _fail(
+                    f"rule must be a PolicyRule or an object, got {type(rule).__name__}",
+                    f"rules[{index}]",
+                )
+        if not rules:
+            raise _fail(
+                "a policy document must contain at least one rule; an empty "
+                "document would silently allow every action",
+                "rules",
+            )
+        seen: Dict[str, int] = {}
+        for index, rule in enumerate(rules):
+            if rule.rule_id in seen:
+                raise _fail(
+                    f"duplicate rule_id '{rule.rule_id}' "
+                    f"(rules[{seen[rule.rule_id]}] and rules[{index}]); "
+                    "rule IDs must be unique within a document",
+                    f"rules[{index}].rule_id",
+                )
+            seen[rule.rule_id] = index
+        frozen_rules = tuple(rules)
+        _check_contradictions(frozen_rules)
+        object.__setattr__(self, "rules", frozen_rules)
+
+    @property
+    def rule_ids(self) -> Tuple[str, ...]:
+        return tuple(rule.rule_id for rule in self.rules)
+
+    def get_rule(self, rule_id: str) -> PolicyRule:
+        """The rule with ``rule_id``; raises ``KeyError`` if there is none."""
+        for rule in self.rules:
+            if rule.rule_id == rule_id:
+                return rule
+        raise KeyError(rule_id)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The document as a plain JSON-compatible dict (fresh deep copy)."""
+        return {
+            "policy_id": self.policy_id,
+            "version": self.version,
+            "schema_version": self.schema_version,
+            "description": self.description,
+            "rules": [rule.to_dict() for rule in self.rules],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "PolicyDocument":
+        """Build a document from a parsed mapping, rejecting unknown keys.
+
+        ``schema_version`` must be present and explicit in serialized form,
+        so a reader never has to guess which format it was handed.
+        """
+        if not isinstance(data, Mapping):
+            raise _fail(f"policy document must be an object, got {type(data).__name__}", "")
+        unknown = sorted(set(data) - _DOCUMENT_KEYS, key=str)
+        if unknown:
+            raise _fail(f"unknown document keys: {unknown}", "")
+        for key in _DOCUMENT_REQUIRED_KEYS:
+            if key not in data:
+                raise _fail(f"missing required key '{key}'", key)
+        return cls(
+            policy_id=data["policy_id"],
+            version=data["version"],
+            rules=data["rules"],
+            schema_version=data["schema_version"],
+            description=data.get("description", ""),
+        )
+
+    @classmethod
+    def from_constraints(
+        cls,
+        policy_id: str,
+        version: int,
+        constraints: Sequence[Constraint],
+        rule_ids: Sequence[str],
+        description: str = "",
+    ) -> "PolicyDocument":
+        """Build a document from in-code constraints with explicit rule IDs.
+
+        Rule IDs are required, never auto-generated: an ID invented from
+        position or content would silently change meaning when rules are
+        inserted or edited, which is exactly what stable IDs exist to
+        prevent. Constraints with non-JSON bounds raise
+        :class:`PolicyValidationError`.
+        """
+        if len(constraints) != len(rule_ids):
+            raise _fail(
+                f"rule_ids has {len(rule_ids)} entries for {len(constraints)} "
+                "constraints; every rule needs an explicit stable ID",
+                "rule_ids",
+            )
+        rules: List[PolicyRule] = []
+        for index, (constraint, rule_id) in enumerate(zip(constraints, rule_ids)):
+            if not isinstance(constraint, Constraint):
+                raise _fail(
+                    f"expected a Constraint, got {type(constraint).__name__}",
+                    f"rules[{index}]",
+                )
+            try:
+                rules.append(
+                    PolicyRule(
+                        rule_id=rule_id,
+                        field=constraint.field,
+                        op=constraint.op,
+                        bound=constraint.bound,
+                        mode=constraint.mode,
+                        reason=constraint.reason,
+                        required=constraint.required,
+                    )
+                )
+            except PolicyValidationError as exc:
+                if exc.path:
+                    raise PolicyValidationError(
+                        str(exc).split(": ", 1)[-1], f"rules[{index}].{exc.path}"
+                    ) from exc
+                raise
+        return cls(
+            policy_id=policy_id,
+            version=version,
+            rules=tuple(rules),
+            description=description,
+        )
+
+    def canonical_json(self) -> str:
+        """The canonical JSON rendering the digest is taken over.
+
+        Object keys are sorted, whitespace is minimal, and rule order is
+        preserved. ``PolicyDocument.from_dict(json.loads(doc.canonical_json()))``
+        reproduces ``doc`` exactly.
+        """
+        return _canonical_json(self.to_dict())
+
+    @property
+    def digest(self) -> str:
+        """``sha256:<hex>`` over the UTF-8 canonical JSON. Identity, not a signature."""
+        return f"sha256:{hashlib.sha256(self.canonical_json().encode('utf-8')).hexdigest()}"
+
+    @property
+    def identity(self) -> str:
+        """``<policy_id>@<version>#sha256:<hex>`` — what traces record."""
+        return f"{self.policy_id}@{self.version}#{self.digest}"
+
+    def constraints(self) -> Tuple[Constraint, ...]:
+        """The document's rules as enforceable constraints, in rule order."""
+        return tuple(rule.to_constraint() for rule in self.rules)
+
+    def to_constraint_engine(self) -> ConstraintEngine:
+        """An engine bound to this document.
+
+        The engine's ``policy_identity`` is this document's
+        :attr:`identity`, and it refuses ``add_constraint``: an engine that
+        could drift from its document would make that identity a lie.
+        Build a new document (and engine) to change policy.
+        """
+        return ConstraintEngine(policy_document=self)
+
+    def __hash__(self) -> int:
+        return hash(self.canonical_json())

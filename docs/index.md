@@ -10,6 +10,7 @@ fail-closed behavior under timeouts and network degradation.
 | If you want to… | Read |
 |---|---|
 | Understand the design and the four controls | [concepts.md](concepts.md) |
+| Define policy as a validated, versioned document | [policy-documents.md](policy-documents.md) |
 | Look up a class or method | [api.md](api.md) |
 | Put this in front of an existing agent | [integrations.md](integrations.md) |
 | Understand the threat model and its limits | [security.md](security.md) |

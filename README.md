@@ -197,6 +197,7 @@ calls immediately before execution. See the
 | Concern | Module | Key classes |
 |---|---|---|
 | Constraint enforcement | `safeagentl.constraints` | `Constraint`, `ConstraintEngine` |
+| Policy documents | `safeagentl.policy` | `PolicyDocument`, `PolicyRule` |
 | Auditable decision traces | `safeagentl.explainability` | `DecisionTrace`, `DecisionLogger` |
 | Defense-in-depth safety | `safeagentl.safety` | `AnomalyDetector`, `CircuitBreaker`, `SafetyStack` |
 | Fail-closed resilience | `safeagentl.network` | `PriorityRouter`, `TimeoutToSafeDefault`, `PartitionTolerantCache` |
@@ -206,7 +207,9 @@ calls immediately before execution. See the
 | LangChain adapter | `safeagentl.integrations.langchain` | `SafeAgentMiddleware` |
 
 Full reference: [docs/api.md](docs/api.md). Concepts and design rationale:
-[docs/concepts.md](docs/concepts.md).
+[docs/concepts.md](docs/concepts.md). Policies can also be defined as
+validated, versioned documents with stable rule IDs and a digest identity
+recorded in every trace: [docs/policy-documents.md](docs/policy-documents.md).
 
 ## API stability
 
