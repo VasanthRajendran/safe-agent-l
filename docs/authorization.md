@@ -53,9 +53,14 @@ expected head (`authority.receipts.head`). Anyone holding the receipt key
 can rewrite the chain. Legacy `DecisionLogger` traces are unsigned and are
 not tamper-evident.
 
-Audit failure behavior: if the trace, decision receipt, or intent receipt
-cannot be written, the handler is never invoked and authorization latches
-closed. If the outcome receipt fails after the handler ran,
+Audit and store failure behavior: if the trace, decision receipt, or
+intent receipt cannot be written, the handler is never invoked and
+authorization latches closed. A revocation-store read or write failure
+also latches admissions closed permanently, until a new `Authority` is
+constructed; one brief store outage therefore takes the gate down until
+restart, by design, because revocation state was unverifiable. Denials
+are still recorded as receipts while receipt storage itself is healthy,
+with reason `revocation_unavailable`. If the outcome receipt fails after the handler ran,
 `AuditWriteError` is raised with `execution_may_have_occurred=True`, the
 permit stays consumed, and there is no automatic retry. Exactly-once
 external side effects are not claimed.

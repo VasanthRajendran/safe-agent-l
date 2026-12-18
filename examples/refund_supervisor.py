@@ -7,6 +7,7 @@ Deterministic simulated handler; no payment or model API. Run:
 from __future__ import annotations
 
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -35,21 +36,28 @@ def main() -> List[str]:
     # checks the order against an approved-order table (order -> customer
     # and cumulative refund cap) and keeps a running total, so repeated
     # under-limit calls cannot accumulate past the order's cap.
-    approved_orders = {"order:123": {"customer_id": "customer:7", "cap_cents": 6_000}}
+    # Approved-order allowlist only; this does not authenticate a customer.
+    approved_orders = {"order:123": {"cap_cents": 6_000}}
     refunded_by_order: Dict[str, int] = {}
+    handler_entries: List[Dict[str, Any]] = []
+    ledger_lock = threading.Lock()
 
     def refund_handler(params: Dict[str, Any]) -> Dict[str, Any]:
-        order = approved_orders.get(params["order_id"])
-        if order is None:
-            raise ValueError(f"order not approved for refund: {params['order_id']}")
-        total = refunded_by_order.get(params["order_id"], 0) + params["amount_cents"]
-        if total > order["cap_cents"]:
-            raise ValueError(
-                f"cumulative refund {total} exceeds order cap {order['cap_cents']}"
-            )
-        refunded_by_order[params["order_id"]] = total
-        executed.append(dict(params))
-        return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
+        # Check, ledger update, and simulated refund are atomic under the
+        # lock; without it concurrent handlers can both pass the cap.
+        with ledger_lock:
+            handler_entries.append(dict(params))
+            order = approved_orders.get(params["order_id"])
+            if order is None:
+                raise ValueError(f"order not approved for refund: {params['order_id']}")
+            total = refunded_by_order.get(params["order_id"], 0) + params["amount_cents"]
+            if total > order["cap_cents"]:
+                raise ValueError(
+                    f"cumulative refund {total} exceeds order cap {order['cap_cents']}"
+                )
+            refunded_by_order[params["order_id"]] = total
+            executed.append(dict(params))
+            return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
 
     keys = SigningKeys.generate()
     with tempfile.TemporaryDirectory() as tmp:
@@ -156,7 +164,7 @@ def main() -> List[str]:
         assert pending.permit_id is not None
         blocked = gate.execute(pending.permit_id, credential=worker_cred)
         lines.append(f"after root revocation execution status={blocked.status} reason={blocked.reason}")
-        lines.append(f"handler invocations total={len(executed)}")
+        lines.append(f"handler entries total={len(handler_entries)} successful refunds={len(executed)}")
 
         sink.close()
         records = read_receipts(str(Path(tmp) / "receipts.jsonl"))

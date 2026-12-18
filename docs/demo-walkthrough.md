@@ -4,9 +4,13 @@ A plain-language script for explaining this library live, in about five
 minutes, using `examples/refund_supervisor.py`. Run it first:
 
 ```bash
-pip install "git+https://github.com/VasanthRajendran/safe-agent-l.git@32543e7"
+git clone https://github.com/VasanthRajendran/safe-agent-l.git
+cd safe-agent-l
+pip install .
 python examples/refund_supervisor.py
 ```
+
+Use a checkout: installing from a URL does not ship `examples/`.
 
 ## The one-sentence version
 

@@ -19,8 +19,9 @@ production, and applies these controls at the point of action:
    detection, custom checks) all evaluate every action, and a circuit
    breaker halts the agent after repeated failures.
 4. **Fail-closed resilience** — guardrail checks that time out default to
-   *deny*, and last-known-good policy stays enforced through network
-   degradation and partitions, resynchronizing on recovery.
+   *deny*. A partition-tolerant cache keeps the last-known-good policy
+   value available and flagged stale; wiring that cached value into
+   enforcement and resynchronizing it is caller-managed.
 5. **Optional delegation and authorization** — authority-issued
    credentials, grants that can be delegated narrower but never wider
    (at most two edges), revocation checked again at execution, one-use
@@ -107,9 +108,14 @@ Be clear-eyed about what a library can and cannot do:
 > pinned commit:
 >
 > ```bash
-> pip install "git+https://github.com/VasanthRajendran/safe-agent-l.git@32543e7"
+> git clone https://github.com/VasanthRajendran/safe-agent-l.git
+> cd safe-agent-l
+> pip install .
 > python examples/refund_supervisor.py
 > ```
+>
+> (`pip install` from a URL does not ship `examples/`, so use a checkout
+> for the demo.)
 
 ```bash
 pip install safe-agent-l

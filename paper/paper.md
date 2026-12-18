@@ -28,8 +28,8 @@ explainability, where every decision is logged as a complete,
 reconstructable trace; (3) defense-in-depth safety controls, where
 independent safety layers and a circuit breaker reduce the chance that a
 single failed check lets an unsafe action reach production; and (4)
-network-aware resilience, where these controls fail closed under network
-delay, message loss, or partition. The library provides one module per
+network-aware resilience, where checks fail closed on timeout and a
+cache keeps last-known-good policy available under partition. The library provides one module per
 control (`constraints`, `explainability`, `safety`, `network`) plus a
 `SafeAgent` orchestrator that composes them into a single decision
 pipeline. An optional authorization layer adds authority-issued
@@ -76,8 +76,9 @@ defense-in-depth principles from systems safety engineering
 [@leveson2011engineering]. The network module (Pillar 4) supplies a
 priority router for safety-critical control signals, a
 timeout-to-safe-default wrapper that fails closed rather than open, and a
-partition-tolerant policy cache that keeps enforcing the last-known-good
-policy through a network partition and resynchronizes afterward. An
+partition-tolerant policy cache that keeps the last-known-good policy
+value available, flagged stale, through a network partition; wiring it
+into enforcement and resynchronizing it are caller-managed. An
 optional authorization layer adds bounded delegation: authority-issued
 credentials, grants delegable only narrower (at most two edges),
 revocation rechecked at execution admission, one-use permits bound to

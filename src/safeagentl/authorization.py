@@ -290,6 +290,7 @@ class Authority:
         self._revoke_receipts: Dict[str, Receipt] = {}
         self._locally_revoked: set = set()
         self._closed = False
+        self._closed_reason = AuthzReason.AUDIT_UNAVAILABLE
         self._lock = threading.RLock()
 
     # -- administration (trusted host code only, never agent tools) --
@@ -391,14 +392,14 @@ class Authority:
             try:
                 self._revocations.revoke(grant_id)
             except Exception as exc:
-                self._closed = True
+                self._latch_closed(AuthzReason.REVOCATION_UNAVAILABLE)
                 raise AuthzDenied(AuthzReason.REVOCATION_UNAVAILABLE) from exc
             try:
                 receipt = self.receipts.append(
                     "GRANT_REVOKED", {"grant_id": grant_id, "actor": caller, "reason": reason}
                 )
             except AuditWriteError:
-                self._closed = True
+                self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
                 raise
             self._revoke_receipts[grant_id] = receipt
             return receipt
@@ -412,7 +413,8 @@ class Authority:
         """Authenticate caller and grant chain before the proposer runs."""
         with self._lock:
             if self._closed or self.receipts.closed:
-                return AuthzResult(False, AuthzReason.AUDIT_UNAVAILABLE, None, ())
+                reason = self._closed_reason if self._closed else AuthzReason.AUDIT_UNAVAILABLE
+                return AuthzResult(False, reason, None, ())
             try:
                 caller = self._authenticate(credential)
             except AuthzDenied as denied:
@@ -478,7 +480,7 @@ class Authority:
             return self.receipts.append("DECISION", payload)
         except AuditWriteError:
             with self._lock:
-                self._closed = True
+                self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
             raise
 
     def _new_permit_id(self) -> str:
@@ -498,7 +500,7 @@ class Authority:
             grant = self._grants[grant_id]
             now = int(self._clock())
             # Sweep every expired permit, consumed or not, so unused
-            # permits cannot accumulate without bound. A swept permit
+            # expired permits do not pile up over time. A swept permit
             # later presented to execute() reports permit_not_found.
             expired = [pid for pid, item in self._permits.items() if now >= item.expires_at]
             for pid in expired:
@@ -541,7 +543,7 @@ class Authority:
                     },
                 )
             except AuditWriteError:
-                self._closed = True
+                self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
                 raise
             operation = self._operations[permit.operation]
             params = dict(permit.params)
@@ -558,12 +560,12 @@ class Authority:
     # -- internals --
 
     def _record_dispatch_denied(self, permit_id: str, reason: AuthzReason) -> None:
-        if self._closed or self.receipts.closed:
-            return  # latched closed: denial stands, no record can be written
+        if self.receipts.closed:
+            return  # receipt storage itself failed; no record can be written
         try:
             self.receipts.append("DISPATCH_DENIED", {"permit_id": permit_id, "reason": reason.value})
         except AuditWriteError:
-            self._closed = True
+            self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
             raise
 
     def _record_outcome(self, permit_id: str, outcome: str, error_type: Optional[str]) -> Receipt:
@@ -574,7 +576,7 @@ class Authority:
             )
         except AuditWriteError as exc:
             with self._lock:
-                self._closed = True
+                self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
             raise AuditWriteError(
                 "outcome receipt could not be recorded; execution may already have occurred",
                 execution_may_have_occurred=True,
@@ -583,7 +585,7 @@ class Authority:
 
     def _admission_denial(self, permit_id: str, credential: Optional[Credential]) -> Optional[AuthzReason]:
         if self._closed or self.receipts.closed:
-            return AuthzReason.AUDIT_UNAVAILABLE
+            return self._closed_reason if self._closed else AuthzReason.AUDIT_UNAVAILABLE
         try:
             caller = self._authenticate(credential)
         except AuthzDenied as denied:
@@ -607,9 +609,14 @@ class Authority:
             return reason
         return self._check_action(permit.grant_id, permit.operation, permit.params)
 
+    def _latch_closed(self, reason: AuthzReason) -> None:
+        if not self._closed:
+            self._closed_reason = reason
+        self._closed = True
+
     def _require_open(self) -> None:
         if self._closed or self.receipts.closed:
-            raise AuthzDenied(AuthzReason.AUDIT_UNAVAILABLE)
+            raise AuthzDenied(self._closed_reason if self._closed else AuthzReason.AUDIT_UNAVAILABLE)
 
     def _validate_spec(self, spec: GrantSpec) -> None:
         for name in spec.operations:
@@ -626,7 +633,7 @@ class Authority:
 
     def close_on_audit_failure(self) -> None:
         with self._lock:
-            self._closed = True
+            self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
 
     def _require_subject(self, subject: str) -> None:
         if subject not in self._principals:
@@ -712,7 +719,7 @@ class Authority:
                 # state is unknown. Latch admissions closed permanently:
                 # recovering silently would admit actions whose revocation
                 # status was never verified.
-                self._closed = True
+                self._latch_closed(AuthzReason.REVOCATION_UNAVAILABLE)
                 return AuthzReason.REVOCATION_UNAVAILABLE
             if revoked:
                 return AuthzReason.REVOKED if item.grant_id == grant.grant_id else AuthzReason.ANCESTOR_REVOKED

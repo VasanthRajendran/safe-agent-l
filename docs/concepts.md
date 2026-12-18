@@ -71,8 +71,9 @@ counted as a failure, not skipped (fail-closed). The included
 `detector.as_layer("price")`.
 
 Layers are deliberately independent of the constraint engine and of each
-other, so a single defect (a bad constraint config, a blind spot in one
-detector) cannot alone let an unsafe action through. The shared
+other, so a single defective check is less likely to admit an unsafe
+action on its own. Configurable layers cannot guarantee that; a defect
+shared across layers, or a misconfiguration of all of them, still can. The shared
 `CircuitBreaker` is the last line: repeated failures halt the agent
 entirely.
 

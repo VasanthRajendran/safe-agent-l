@@ -39,8 +39,10 @@ layer (see [authorization.md](authorization.md)).
 |---|---|---|
 | `allowed` | `bool` | whether the governed action may execute |
 | `action` | `dict` | the governed action (post-clipping); execute this, never the raw proposal |
-| `trace` | `DecisionTrace` | the audit record for this decision |
-| `reason` | `str` | `""`, `"constraint_violation"`, `"safety_control_triggered"`, or `"timeout_to_safe_default"` |
+| `trace` | `DecisionTrace \| None` | the audit record for this decision |
+| `reason` | `str` | `""` when allowed; otherwise a denial code such as `"constraint_violation"`, `"safety_control_triggered"`, `"timeout_to_safe_default"`, `"proposal_failed:<type>"`, or an `AuthzReason` value on the authorization path |
+| `permit_id` | `str \| None` | authorization path only: one-use handle for `execute()` |
+| `authorization_receipt` | `Receipt \| None` | authorization path only: the decision receipt |
 
 ## `safeagentl.constraints`
 
@@ -48,7 +50,7 @@ layer (see [authorization.md](authorization.md)).
 
 One machine-readable rule on one action field. Operators: `gte`, `lte`,
 `gt`, `lt`, `eq`, `in`, `not_in`. `EnforcementMode.CLIP` is only valid for
-the four ordering operators; anything else raises
+`gte` and `lte` (the operators with a well-defined nearest bound); anything else raises
 `InvalidConstraintError` at construction. When `required=True`, the
 constraint rejects the action if the field is absent entirely; otherwise,
 missing fields are ignored for backward compatibility.

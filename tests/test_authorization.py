@@ -458,7 +458,7 @@ def test_revocation_store_read_error_latches_closed_after_recovery() -> None:
     store.broken = False  # store recovers
     decision = h.decide(grant)
     assert not decision.allowed
-    assert decision.reason == "audit_unavailable"  # latched, not recovered
+    assert decision.reason == "revocation_unavailable"  # latched, not recovered
     assert h.executed == []
 
 
@@ -480,3 +480,36 @@ def test_expired_unused_permits_are_swept() -> None:
     result = h.gate.execute(permit_ids[0], credential=fresh)
     assert result.status == "denied" and result.reason == "permit_not_found"
     assert h.executed == []
+
+
+def test_store_failure_at_execute_latches_and_records_denial() -> None:
+    """Execute-path store failure: denial receipt still written, then latched."""
+
+    class FlakyStore:
+        def __init__(self) -> None:
+            self.broken = False
+
+        def is_revoked(self, grant_id: str) -> bool:
+            if self.broken:
+                raise RuntimeError("store down")
+            return False
+
+        def revoke(self, grant_id: str) -> None:
+            pass
+
+    store = FlakyStore()
+    h = Harness(revocations=store)
+    _, grant = h.worker_grant()
+    decision = h.decide(grant)
+    assert decision.permit_id is not None
+    before = len(h.sink.receipts)  # type: ignore[attr-defined]
+    store.broken = True
+    result = h.gate.execute(decision.permit_id, credential=h.worker_cred)
+    assert result.status == "denied" and result.reason == "revocation_unavailable"
+    assert h.executed == []
+    records = h.sink.receipts  # type: ignore[attr-defined]
+    assert len(records) > before  # dispatch denial was recorded
+    assert records[-1].event == "DISPATCH_DENIED"
+    store.broken = False
+    decision2 = h.decide(grant)
+    assert not decision2.allowed and decision2.reason == "revocation_unavailable"

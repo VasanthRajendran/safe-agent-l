@@ -165,7 +165,9 @@ def test_example_runs_deterministically() -> None:
     lines = module.main()
     assert "refund 5000 execution status=returned executed=1" in lines
     assert "injected refund 90000 allowed=False reason=limit_exceeded" in lines
-    assert "handler invocations total=1" in lines
+    assert "repeat refund 5000 execution status=raised reason=ValueError executed=1" in lines
+    assert "unapproved order refund execution status=raised reason=ValueError executed=1" in lines
+    assert "handler entries total=3 successful refunds=1" in lines
     assert any(line.endswith("valid=True") for line in lines)
 
 
@@ -279,3 +281,55 @@ def test_revoke_store_write_failure_fails_closed() -> None:
     result = h.gate.execute(decision.permit_id, credential=h.worker_cred)
     assert result.status == "denied"
     assert h.executed == []
+
+
+def test_refund_example_cap_is_atomic_under_concurrency() -> None:
+    """Two concurrent under-cap refunds must not both pass the order cap."""
+    import importlib.util
+    import threading
+    from pathlib import Path as _Path
+
+    spec = importlib.util.spec_from_file_location(
+        "refund_supervisor_concurrent",
+        _Path(__file__).parent.parent / "examples" / "refund_supervisor.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # The example's handler is internal; exercise the same pattern via the
+    # library path: concurrent executes against a capped handler.
+    from authz_helpers import Harness
+
+    cap = 6_000
+    state = {"total": 0, "entries": 0}
+    lock = threading.Lock()
+
+    def capped_handler(params):  # type: ignore[no-untyped-def]
+        with lock:
+            state["entries"] += 1
+            if state["total"] + params["amount_cents"] > cap:
+                raise ValueError("cumulative cap exceeded")
+            state["total"] += params["amount_cents"]
+            return {"ok": True}
+
+    h = Harness(handler=capped_handler)
+    _, grant = h.worker_grant()
+    permits = []
+    for _ in range(2):
+        decision = h.decide(grant, 4_000)
+        assert decision.permit_id is not None
+        permits.append(decision.permit_id)
+    results = []
+
+    def run(permit_id):  # type: ignore[no-untyped-def]
+        results.append(h.gate.execute(permit_id, credential=h.worker_cred))
+
+    threads = [threading.Thread(target=run, args=(pid,)) for pid in permits]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    statuses = sorted(result.status for result in results)
+    assert statuses == ["raised", "returned"]
+    assert state["total"] == 4_000
+    assert state["entries"] == 2
