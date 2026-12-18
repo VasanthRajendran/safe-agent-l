@@ -127,7 +127,10 @@ class SafeAgent:
         if self.policy_cache is not None:
             _, stale = self.policy_cache.get()
             if stale:
-                reasoning.append("policy cache stale: enforcing last-known-good policy (partition tolerance)")
+                reasoning.append(
+                    "policy cache stale: last-known-good value available "
+                    "but not enforced by SafeAgent (caller-managed)"
+                )
 
         try:
             if self.timeout_guard is not None:

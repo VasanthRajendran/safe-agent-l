@@ -513,3 +513,28 @@ def test_store_failure_at_execute_latches_and_records_denial() -> None:
     store.broken = False
     decision2 = h.decide(grant)
     assert not decision2.allowed and decision2.reason == "revocation_unavailable"
+
+
+def test_delegate_lookup_only_subset_drops_irrelevant_limit() -> None:
+    """Narrowing to lookup-only must not require carrying the refund limit."""
+    h = Harness()
+    root = h.root_grant()
+    lookup = h.authority.delegate(
+        h.supervisor_cred,
+        root.grant_id,
+        GrantSpec(
+            subject="worker",
+            operations=frozenset({"refund.lookup"}),
+            limits={},
+            expires_at=NOW + 900,
+        ),
+    )
+    decision = h.gate.decide(
+        {}, h.propose(operation="refund.lookup"), credential=h.worker_cred, grant_id=lookup.grant_id
+    )
+    assert decision.allowed and decision.permit_id is not None
+    result = h.gate.execute(decision.permit_id, credential=h.worker_cred)
+    assert result.status == "returned"
+    denied = h.decide(lookup, 5_000)
+    assert not denied.allowed and denied.reason == "operation_not_granted"
+    assert h.executed == []

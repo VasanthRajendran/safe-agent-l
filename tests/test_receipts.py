@@ -284,9 +284,15 @@ def test_revoke_store_write_failure_fails_closed() -> None:
 
 
 def test_refund_example_cap_is_atomic_under_concurrency() -> None:
-    """The example's real handler: concurrent refunds cannot both pass the cap."""
+    """Controlled scheduling: second handler must block on the ledger lock.
+
+    The first handler pauses inside the lock (interleave hook). If the lock
+    were removed, the second execution would complete during that pause;
+    this test fails in that case, unlike a plain barrier start.
+    """
     import importlib.util
     import threading
+    import time
     from pathlib import Path as _Path
 
     spec = importlib.util.spec_from_file_location(
@@ -296,7 +302,20 @@ def test_refund_example_cap_is_atomic_under_concurrency() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    handler, entries, executed, refunded = module.build_refund_handler(cap_cents=6_000)
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def hook() -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            release.wait(timeout=10)
+
+    handler, entries, executed, refunded = module.build_refund_handler(
+        cap_cents=6_000, interleave_hook=hook
+    )
 
     from authz_helpers import Harness
 
@@ -307,19 +326,74 @@ def test_refund_example_cap_is_atomic_under_concurrency() -> None:
         decision = h.decide(grant, 4_000)
         assert decision.permit_id is not None
         permits.append(decision.permit_id)
-    barrier = threading.Barrier(2)
     results = []
 
     def run(permit_id):  # type: ignore[no-untyped-def]
-        barrier.wait(timeout=5)  # force the executions to overlap
         results.append(h.gate.execute(permit_id, credential=h.worker_cred))
 
-    threads = [threading.Thread(target=run, args=(pid,)) for pid in permits]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=10)
+    first = threading.Thread(target=run, args=(permits[0],))
+    first.start()
+    assert entered.wait(timeout=5)
+    second = threading.Thread(target=run, args=(permits[1],))
+    second.start()
+    time.sleep(0.3)
+    assert second.is_alive(), "second handler did not block on the ledger lock"
+    assert results == []
+    release.set()
+    first.join(timeout=10)
+    second.join(timeout=10)
     assert sorted(result.status for result in results) == ["raised", "returned"]
     assert len(entries) == 2
     assert len(executed) == 1
     assert refunded == {"order:123": 4_000}
+
+
+def test_jsonl_sink_short_write_flush_fsync_failures_disable_permanently(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Fault-inject the real JsonlReceiptSink write/flush/fsync branches."""
+    import os
+
+    from safeagentl import JsonlReceiptSink
+    from safeagentl.receipts import AuditWriteError, Receipt
+
+    def make_receipt() -> Receipt:
+        return Receipt(
+            seq=1, authority_id="a", event="TEST", timestamp=1,
+            prev_hash="0" * 64, payload_json="{}", record_hash="1" * 64, mac="2" * 64,
+        )
+
+    # Short write
+    sink = JsonlReceiptSink(str(tmp_path / "short.jsonl"))
+    monkeypatch.setattr(sink._file, "write", lambda line: 1)
+    with pytest.raises(AuditWriteError):
+        sink.append(make_receipt())
+    with pytest.raises(AuditWriteError, match="disabled"):
+        sink.append(make_receipt())
+    sink.close()
+
+    # Flush failure
+    sink = JsonlReceiptSink(str(tmp_path / "flush.jsonl"))
+
+    def bad_flush() -> None:
+        raise OSError("flush failed")
+
+    monkeypatch.setattr(sink._file, "flush", bad_flush)
+    with pytest.raises(AuditWriteError):
+        sink.append(make_receipt())
+    with pytest.raises(AuditWriteError, match="disabled"):
+        sink.append(make_receipt())
+    monkeypatch.undo()
+    sink.close()
+
+    # Fsync failure (after construction, which fsyncs the directory)
+    sink = JsonlReceiptSink(str(tmp_path / "fsync.jsonl"))
+
+    def bad_fsync(fd: int) -> None:
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", bad_fsync)
+    with pytest.raises(AuditWriteError):
+        sink.append(make_receipt())
+    monkeypatch.undo()
+    with pytest.raises(AuditWriteError, match="disabled"):
+        sink.append(make_receipt())
+    sink.close()

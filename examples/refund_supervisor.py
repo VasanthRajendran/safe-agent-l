@@ -26,7 +26,7 @@ from safeagentl import (
 NOW = 1_800_000_000
 
 
-def build_refund_handler(cap_cents: int = 6_000) -> Any:
+def build_refund_handler(cap_cents: int = 6_000, interleave_hook: Any = None) -> Any:
     """Application policy the library does NOT provide, shown honestly.
 
     Grants carry per-call limits only and do not bind an order. The host
@@ -52,6 +52,8 @@ def build_refund_handler(cap_cents: int = 6_000) -> Any:
                 raise ValueError(
                     f"cumulative refund {total} exceeds order cap {order['cap_cents']}"
                 )
+            if interleave_hook is not None:
+                interleave_hook()  # test seam: runs inside the lock
             refunded_by_order[params["order_id"]] = total
             executed.append(dict(params))
             return {"refunded": params["amount_cents"], "order_id": params["order_id"]}

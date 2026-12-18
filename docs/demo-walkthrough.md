@@ -51,8 +51,9 @@ provide.
 
 ## Walk one receipt check
 
-Every grant, delegation, decision, execution intent, outcome, denial,
-and revocation appends a receipt: sequence number, previous receipt's
+Every issued grant, successful delegation, decision, execution intent,
+outcome, dispatch denial, and revocation appends a receipt. Rejected
+delegation attempts raise to the caller and are not receipted: sequence number, previous receipt's
 hash, payload, and an HMAC with the receipt key. `verify_receipts()`
 recomputes the chain and the HMACs and reports how many records
 checked and whether the chain is valid. If someone edits a record

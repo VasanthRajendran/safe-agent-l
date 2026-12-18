@@ -361,7 +361,7 @@ class Authority:
             if chain_reason is not None:
                 raise AuthzDenied(chain_reason)
             now = int(self._clock())
-            reason = _attenuation_reason(parent, spec, now)
+            reason = self._attenuation_reason(parent, spec, now)
             if reason is not None:
                 raise AuthzDenied(reason)
             grant = self._new_grant(issuer=caller, spec=spec, parent=parent, now=now)
@@ -635,6 +635,28 @@ class Authority:
         with self._lock:
             self._latch_closed(AuthzReason.AUDIT_UNAVAILABLE)
 
+    def _attenuation_reason(self, parent: Grant, spec: GrantSpec, now: int) -> Optional[AuthzReason]:
+        if parent.depth + 1 > MAX_DEPTH:
+            return AuthzReason.DELEGATION_TOO_DEEP
+        if not spec.operations <= parent.operations:
+            return AuthzReason.SCOPE_ESCALATION_OPERATIONS
+        for name, parent_limit in parent.limits.items():
+            # A limit only has to be retained when a delegated operation
+            # actually declares that integer parameter. Delegating a
+            # lookup-only subset must not require carrying a refund limit.
+            applies = any(
+                dict(self._operations[op].param_types).get(name) is int
+                for op in spec.operations
+            )
+            if not applies:
+                continue
+            child_limit = spec.limits.get(name)
+            if child_limit is None or child_limit > parent_limit:
+                return AuthzReason.SCOPE_ESCALATION_LIMITS
+        if spec.expires_at <= now or spec.expires_at > parent.expires_at:
+            return AuthzReason.SCOPE_ESCALATION_EXPIRY
+        return None
+
     def _require_subject(self, subject: str) -> None:
         if subject not in self._principals:
             raise AuthzDenied(AuthzReason.UNKNOWN_PRINCIPAL)
@@ -724,20 +746,6 @@ class Authority:
             if revoked:
                 return AuthzReason.REVOKED if item.grant_id == grant.grant_id else AuthzReason.ANCESTOR_REVOKED
         return None
-
-
-def _attenuation_reason(parent: Grant, spec: GrantSpec, now: int) -> Optional[AuthzReason]:
-    if parent.depth + 1 > MAX_DEPTH:
-        return AuthzReason.DELEGATION_TOO_DEEP
-    if not spec.operations <= parent.operations:
-        return AuthzReason.SCOPE_ESCALATION_OPERATIONS
-    for name, parent_limit in parent.limits.items():
-        child_limit = spec.limits.get(name)
-        if child_limit is None or child_limit > parent_limit:
-            return AuthzReason.SCOPE_ESCALATION_LIMITS
-    if spec.expires_at <= now or spec.expires_at > parent.expires_at:
-        return AuthzReason.SCOPE_ESCALATION_EXPIRY
-    return None
 
 
 def _params_reason(

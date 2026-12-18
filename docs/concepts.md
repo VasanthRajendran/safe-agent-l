@@ -42,7 +42,8 @@ Constraint(field="tool",  op="in",  bound={"lookup_customer", "create_ticket"}, 
 
 Operators: `gte`, `lte`, `gt`, `lt`, `eq`, `in`, `not_in`. Enforcement
 modes: `REJECT` (deny the action) and `CLIP` (coerce to the bound; only
-valid for ordering operators). Set `required=True` when a missing field
+valid for `gte` and `lte`). The timeout guard wraps the proposal step
+only, not constraint or safety checks. Set `required=True` when a missing field
 must reject the action instead of being silently ignored. `ConstraintEngine.verify_configuration()`
 catches contradictory bounds (e.g. min > max) before deployment.
 
