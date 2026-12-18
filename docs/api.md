@@ -137,8 +137,7 @@ is_stale)` always answers, even mid-partition. `is_stale` property.
 
 ## `safeagentl.authorization` and `safeagentl.receipts`
 
-Optional delegation/authorization layer, unreleased on PyPI (install
-from a checkout of `main`; see README). Full threat model and limits in
+Optional delegation/authorization layer, included in 0.3.0. Full threat model and limits in
 [authorization.md](authorization.md).
 
 - `Authority(keys, root_issuers, operations, receipt_sink, revocations=None, clock=None)`

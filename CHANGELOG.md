@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 (with the pre-1.0 caveat that minor versions may contain breaking changes,
 which will always be listed here).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-17
 
 ### Added
 
@@ -51,9 +51,6 @@ which will always be listed here).
   receipts with stated limits, and `assess_conformance()` is documented
   as a legacy configuration heuristic, not a conformance assessment.
 
-
-## [0.3.0] - 2026-10-12
-
 ### Added
 
 - Optional LangChain middleware adapter that governs every tool call before
@@ -64,7 +61,7 @@ which will always be listed here).
 
 - Expanded `CITATION.cff` with abstract, keywords and project URL, and
   prepared for a Zenodo DOI.
-- Updated the README to reflect the approved IEEE P1968 PAR.
+- Updated the README to reflect the IEEE P1968 PAR.
 
 ## [0.2.2] - 2026-08-23
 

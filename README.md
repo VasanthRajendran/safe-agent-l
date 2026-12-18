@@ -101,22 +101,6 @@ Be clear-eyed about what a library can and cannot do:
 
 ## Installation
 
-> **Unreleased authorization layer:** the delegation/authorization and
-> receipts code described above is merged on `main` but not yet published
-> to PyPI. `pip install safe-agent-l` currently installs 0.2.2, which
-> does **not** include it. To try the authorization layer, install from
-> a checkout of `main`:
->
-> ```bash
-> git clone https://github.com/VasanthRajendran/safe-agent-l.git
-> cd safe-agent-l
-> pip install .
-> python examples/refund_supervisor.py
-> ```
->
-> (`pip install` from a URL does not ship `examples/`, so use a checkout
-> for the demo.)
-
 ```bash
 pip install safe-agent-l
 ```
