@@ -182,8 +182,11 @@ notify_gate  = SafeAgent(agent_id="wf-notify",   constraint_engine=notify_rules,
 
 ## Adding fail-closed behavior
 
-Wrap slow or network-dependent proposal paths with a timeout guard, and
-keep policy enforcement alive through partitions with a cache:
+Wrap slow or network-dependent proposal paths with a timeout guard (it
+wraps proposals, not safety checks). A policy cache keeps the
+last-known-good value available and flagged stale through partitions;
+wiring that value into enforcement is caller-managed, attaching the
+cache alone does not preserve enforcement:
 
 ```python
 from safeagentl import PartitionTolerantCache, TimeoutToSafeDefault

@@ -111,10 +111,10 @@ class SafetyCheckResult:
 class SafetyStack:
     """Runs every registered layer independently; any failure denies the action.
 
-    Layers are intentionally independent of each other and of Pillar 1's
-    constraint engine, so that a single defect (a bad constraint config, a
-    blind spot in one detector) cannot by itself let an unsafe action
-    through. Repeated layer failures trip the shared :class:`CircuitBreaker`.
+    Layers are intentionally independent of each other and of the
+    constraint engine, so a single defective check is less likely to admit
+    an unsafe action on its own. Configurable layers cannot guarantee
+    that; shared defects or misconfiguration still can. Repeated layer failures trip the shared :class:`CircuitBreaker`.
     """
 
     def __init__(self, layers: Optional[List[SafetyLayer]] = None, breaker: Optional[CircuitBreaker] = None) -> None:

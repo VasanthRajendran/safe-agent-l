@@ -430,3 +430,164 @@ def test_safety_denial_trace_preserves_original_proposal() -> None:
     assert decision.trace.original_action["params"]["amount_cents"] == 5_000
     assert decision.action["params"]["amount_cents"] == 4_000
     assert any("safety" in line for line in decision.trace.reasoning)
+
+
+def test_revocation_store_read_error_latches_closed_after_recovery() -> None:
+    """Regression: a store read failure must latch, not silently recover."""
+
+    class FlakyStore:
+        def __init__(self) -> None:
+            self.broken = True
+            self.revoked: set = set()
+
+        def is_revoked(self, grant_id: str) -> bool:
+            if self.broken:
+                raise RuntimeError("store down")
+            return grant_id in self.revoked
+
+        def revoke(self, grant_id: str) -> None:
+            self.revoked.add(grant_id)
+
+    store = FlakyStore()
+    store.broken = False
+    h = Harness(revocations=store)
+    _, grant = h.worker_grant()
+    store.broken = True
+    decision = h.decide(grant)
+    assert decision.reason == "revocation_unavailable"
+    store.broken = False  # store recovers
+    decision = h.decide(grant)
+    assert not decision.allowed
+    assert decision.reason == "revocation_unavailable"  # latched, not recovered
+    assert h.executed == []
+
+
+def test_expired_unused_permits_are_swept() -> None:
+    """Regression: expired permits must not accumulate without bound."""
+    h = Harness()
+    _, grant = h.worker_grant()
+    permit_ids = []
+    for _ in range(20):
+        decision = h.decide(grant)
+        assert decision.permit_id is not None
+        permit_ids.append(decision.permit_id)
+    assert len(h.authority._permits) == 20
+    h.clock.now = NOW + 31  # all permits expired (30s TTL)
+    fresh = h.authority.issue_credential("worker")
+    decision = h.decide(grant, credential=fresh)  # issuing sweeps expired
+    assert decision.allowed
+    assert len(h.authority._permits) == 1
+    result = h.gate.execute(permit_ids[0], credential=fresh)
+    assert result.status == "denied" and result.reason == "permit_not_found"
+    assert h.executed == []
+
+
+def test_store_failure_at_execute_latches_and_records_denial() -> None:
+    """Execute-path store failure: denial receipt still written, then latched."""
+
+    class FlakyStore:
+        def __init__(self) -> None:
+            self.broken = False
+
+        def is_revoked(self, grant_id: str) -> bool:
+            if self.broken:
+                raise RuntimeError("store down")
+            return False
+
+        def revoke(self, grant_id: str) -> None:
+            pass
+
+    store = FlakyStore()
+    h = Harness(revocations=store)
+    _, grant = h.worker_grant()
+    decision = h.decide(grant)
+    assert decision.permit_id is not None
+    before = len(h.sink.receipts)  # type: ignore[attr-defined]
+    store.broken = True
+    result = h.gate.execute(decision.permit_id, credential=h.worker_cred)
+    assert result.status == "denied" and result.reason == "revocation_unavailable"
+    assert h.executed == []
+    records = h.sink.receipts  # type: ignore[attr-defined]
+    assert len(records) > before  # dispatch denial was recorded
+    assert records[-1].event == "DISPATCH_DENIED"
+    store.broken = False
+    decision2 = h.decide(grant)
+    assert not decision2.allowed and decision2.reason == "revocation_unavailable"
+
+
+def test_delegate_lookup_only_subset_drops_irrelevant_limit() -> None:
+    """Narrowing to lookup-only must not require carrying the refund limit."""
+    h = Harness()
+    root = h.root_grant()
+    lookup = h.authority.delegate(
+        h.supervisor_cred,
+        root.grant_id,
+        GrantSpec(
+            subject="worker",
+            operations=frozenset({"refund.lookup"}),
+            limits={},
+            expires_at=NOW + 900,
+        ),
+    )
+    decision = h.gate.decide(
+        {}, h.propose(operation="refund.lookup"), credential=h.worker_cred, grant_id=lookup.grant_id
+    )
+    assert decision.allowed and decision.permit_id is not None
+    result = h.gate.execute(decision.permit_id, credential=h.worker_cred)
+    assert result.status == "returned"
+    denied = h.decide(lookup, 5_000)
+    assert not denied.allowed and denied.reason == "operation_not_granted"
+    assert h.executed == []
+
+
+def test_mixed_type_param_limit_applicability_consistent() -> None:
+    """Parent and child must agree: int limit does not bind a str param."""
+    from safeagentl import (
+        Authority,
+        GrantSpec,
+        InMemoryReceiptSink,
+        Operation,
+        Principal,
+        SafeAgent,
+        SigningKeys,
+    )
+
+    executed = []
+    authority = Authority(
+        keys=SigningKeys.generate(),
+        root_issuers=frozenset({"ops"}),
+        operations=(
+            Operation("a.set", (("value", int),), lambda p: executed.append(p) or {"ok": True}),
+            Operation("b.set", (("value", str),), lambda p: executed.append(p) or {"ok": True}),
+        ),
+        receipt_sink=InMemoryReceiptSink(),
+        clock=lambda: NOW,
+    )
+    for pid, kind in (("ops", "human"), ("parent", "agent"), ("child", "agent")):
+        authority.register_principal(Principal(pid, kind))
+    ops = authority.issue_credential("ops")
+    parent_cred = authority.issue_credential("parent")
+    child_cred = authority.issue_credential("child")
+    parent = authority.issue_root(
+        ops,
+        GrantSpec("parent", frozenset({"a.set", "b.set"}), {"value": 10}, NOW + 3600),
+    )
+    child = authority.delegate(
+        parent_cred,
+        parent.grant_id,
+        GrantSpec("child", frozenset({"b.set"}), {}, NOW + 900),
+    )
+    gate = SafeAgent("g", authorization=authority)
+    propose_b = lambda _: {"operation": "b.set", "params": {"value": "hello"}}  # noqa: E731
+    parent_decision = gate.decide({}, propose_b, credential=parent_cred, grant_id=parent.grant_id)
+    child_decision = gate.decide({}, propose_b, credential=child_cred, grant_id=child.grant_id)
+    assert parent_decision.allowed == child_decision.allowed
+    assert child_decision.allowed and child_decision.permit_id is not None
+    result = gate.execute(child_decision.permit_id, credential=child_cred)
+    assert result.status == "returned"
+    # The int operation remains bound by the limit for the parent.
+    over = gate.decide(
+        {}, lambda _: {"operation": "a.set", "params": {"value": 11}},
+        credential=parent_cred, grant_id=parent.grant_id,
+    )
+    assert not over.allowed and over.reason == "limit_exceeded"

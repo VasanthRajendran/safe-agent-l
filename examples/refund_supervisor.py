@@ -7,6 +7,7 @@ Deterministic simulated handler; no payment or model API. Run:
 from __future__ import annotations
 
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -25,13 +26,44 @@ from safeagentl import (
 NOW = 1_800_000_000
 
 
-def main() -> List[str]:
-    lines: List[str] = []
+def build_refund_handler(cap_cents: int = 6_000, interleave_hook: Any = None) -> Any:
+    """Application policy the library does NOT provide, shown honestly.
+
+    Grants carry per-call limits only and do not bind an order. The host
+    application must enforce order binding and accumulation. This handler
+    checks an approved-order allowlist (which does not authenticate a
+    customer) and a cumulative per-order cap, atomically under a lock so
+    concurrent handlers cannot both pass the cap.
+    """
+    approved_orders = {"order:123": {"cap_cents": cap_cents}}
+    refunded_by_order: Dict[str, int] = {}
+    handler_entries: List[Dict[str, Any]] = []
     executed: List[Dict[str, Any]] = []
+    ledger_lock = threading.Lock()
 
     def refund_handler(params: Dict[str, Any]) -> Dict[str, Any]:
-        executed.append(dict(params))
-        return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
+        with ledger_lock:
+            handler_entries.append(dict(params))
+            order = approved_orders.get(params["order_id"])
+            if order is None:
+                raise ValueError(f"order not approved for refund: {params['order_id']}")
+            total = refunded_by_order.get(params["order_id"], 0) + params["amount_cents"]
+            if total > order["cap_cents"]:
+                raise ValueError(
+                    f"cumulative refund {total} exceeds order cap {order['cap_cents']}"
+                )
+            if interleave_hook is not None:
+                interleave_hook()  # test seam: runs inside the lock
+            refunded_by_order[params["order_id"]] = total
+            executed.append(dict(params))
+            return {"refunded": params["amount_cents"], "order_id": params["order_id"]}
+
+    return refund_handler, handler_entries, executed, refunded_by_order
+
+
+def main() -> List[str]:
+    lines: List[str] = []
+    refund_handler, handler_entries, executed, _refunded = build_refund_handler()
 
     keys = SigningKeys.generate()
     with tempfile.TemporaryDirectory() as tmp:
@@ -81,10 +113,10 @@ def main() -> List[str]:
         )
         gate = SafeAgent("refund-gateway", authorization=authority)
 
-        def propose(amount: int) -> Any:
+        def propose(amount: int, order_id: str = "order:123") -> Any:
             return lambda _: {
                 "operation": "refund.issue",
-                "params": {"amount_cents": amount, "order_id": "order:123"},
+                "params": {"amount_cents": amount, "order_id": order_id},
             }
 
         decision = gate.decide({}, propose(5_000), credential=worker_cred, grant_id=worker_grant.grant_id)
@@ -92,6 +124,28 @@ def main() -> List[str]:
         assert decision.permit_id is not None
         result = gate.execute(decision.permit_id, credential=worker_cred)
         lines.append(f"refund 5000 execution status={result.status} executed={len(executed)}")
+
+        # Accumulation: a second under-limit refund would pass the grant's
+        # per-call limit, but the application cumulative cap stops it.
+        repeat = gate.decide({}, propose(5_000), credential=worker_cred, grant_id=worker_grant.grant_id)
+        assert repeat.permit_id is not None
+        repeat_result = gate.execute(repeat.permit_id, credential=worker_cred)
+        lines.append(
+            f"repeat refund 5000 execution status={repeat_result.status} "
+            f"reason={repeat_result.reason} executed={len(executed)}"
+        )
+
+        # Order binding: the grant does not name an order, so an unapproved
+        # order passes authorization and is stopped by application policy.
+        wrong_order = gate.decide(
+            {}, propose(1_000, "order:999"), credential=worker_cred, grant_id=worker_grant.grant_id
+        )
+        assert wrong_order.permit_id is not None
+        wrong_result = gate.execute(wrong_order.permit_id, credential=worker_cred)
+        lines.append(
+            f"unapproved order refund execution status={wrong_result.status} "
+            f"reason={wrong_result.reason} executed={len(executed)}"
+        )
 
         injected = gate.decide({}, propose(90_000), credential=worker_cred, grant_id=worker_grant.grant_id)
         lines.append(f"injected refund 90000 allowed={injected.allowed} reason={injected.reason}")
@@ -116,7 +170,7 @@ def main() -> List[str]:
         assert pending.permit_id is not None
         blocked = gate.execute(pending.permit_id, credential=worker_cred)
         lines.append(f"after root revocation execution status={blocked.status} reason={blocked.reason}")
-        lines.append(f"handler invocations total={len(executed)}")
+        lines.append(f"handler entries total={len(handler_entries)} successful refunds={len(executed)}")
 
         sink.close()
         records = read_receipts(str(Path(tmp) / "receipts.jsonl"))

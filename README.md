@@ -19,8 +19,9 @@ production, and applies these controls at the point of action:
    detection, custom checks) all evaluate every action, and a circuit
    breaker halts the agent after repeated failures.
 4. **Fail-closed resilience** — guardrail checks that time out default to
-   *deny*, and last-known-good policy stays enforced through network
-   degradation and partitions, resynchronizing on recovery.
+   *deny*. A partition-tolerant cache keeps the last-known-good policy
+   value available and flagged stale; wiring that cached value into
+   enforcement and resynchronizing it is caller-managed.
 5. **Optional delegation and authorization** — authority-issued
    credentials, grants that can be delegated narrower but never wider
    (at most two edges), revocation checked again at execution, one-use
@@ -89,10 +90,32 @@ Be clear-eyed about what a library can and cannot do:
   Receipts detect modification without the receipt key; tail truncation
   needs an independently retained head, and a key holder can rewrite the
   chain. Legacy decision traces are unsigned.
+- **The attack test corpus is self-authored.** The 23 cases in
+  `tests/test_attacks.py` were written by the same authors as the code;
+  they prove the implementation is consistent with its own threat model,
+  not that it is secure. The injection cases are hostile tool-call
+  dictionaries, not a measured prompt-injection block rate. Independent
+  adversarial evaluation is still needed and is the planned next step.
 - **This is not legal advice** and carries no certification against any
   standard or regulation.
 
 ## Installation
+
+> **Unreleased authorization layer:** the delegation/authorization and
+> receipts code described above is merged on `main` but not yet published
+> to PyPI. `pip install safe-agent-l` currently installs 0.2.2, which
+> does **not** include it. To try the authorization layer, install from
+> a checkout of `main`:
+>
+> ```bash
+> git clone https://github.com/VasanthRajendran/safe-agent-l.git
+> cd safe-agent-l
+> pip install .
+> python examples/refund_supervisor.py
+> ```
+>
+> (`pip install` from a URL does not ship `examples/`, so use a checkout
+> for the demo.)
 
 ```bash
 pip install safe-agent-l
@@ -230,8 +253,8 @@ instructions.
 ## Relationship to the SAFE-AGENT-L standardization effort
 
 The SAFE-AGENT-L governance framework was presented to the IEEE Future
-Networks AI/ML Working Group in February 2026. On 25 September 2026 the IEEE
-SA Standards Board approved the PAR (Project Authorization Request) for
+Networks AI/ML Working Group in February 2026. The IEEE SA Standards
+Board approved the PAR (Project Authorization Request) for
 [IEEE P1968](https://standards.ieee.org/ieee/1968/12749/), *Recommended
 Practice for the Governance of Autonomous Artificial Intelligence (AI) Agent
 Systems*, developed by the Autonomous AI Agent Systems Governance Working

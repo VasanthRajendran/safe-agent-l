@@ -7,15 +7,31 @@ this page is the map.
 
 ## `safeagentl.agent`
 
-### `SafeAgent(agent_id, constraint_engine=None, logger=None, safety_stack=None, policy_cache=None, timeout_guard=None)`
+### `SafeAgent(agent_id, constraint_engine=None, logger=None, safety_stack=None, policy_cache=None, timeout_guard=None, authorization=None)`
 
-Composes the four controls around one decision.
+Composes the four controls around one decision. Passing an
+`authorization.Authority` enables the optional delegation/authorization
+layer (see [authorization.md](authorization.md)).
 
-- `decide(input_state: dict, propose_fn: Callable[[dict], dict]) -> Decision`
+- `decide(input_state: dict, propose_fn: Callable[[dict], dict], *, credential=None, grant_id=None) -> Decision`
   — run the full pipeline for one action. `propose_fn` is your agent.
-- `assess_conformance() -> ConformanceLevel` — development-time
-  self-assessment of the current configuration (`none` / `minimum` /
-  `recommended` / `exemplary`).
+  With authorization configured, the credential and grant chain are
+  checked before `propose_fn` runs, the grant is checked again before
+  constraint clipping, and an allowed decision carries a one-use
+  `permit_id`. Without authorization, `credential`/`grant_id` must not
+  be passed.
+- `execute(permit_id: str, *, credential=None) -> ExecutionResult` —
+  admit and run a previously permitted action through its registered
+  handler. Revocation and grant limits are rechecked at admission;
+  the permit is consumed once. Returns `status` (`returned` / `raised`
+  / `denied`), `reason` on denial, the handler `value`, and the outcome
+  `receipt`. Only available when authorization is configured. This is
+  the only path the authorization layer enforces; calling a handler
+  directly bypasses it.
+- `assess_conformance() -> ConformanceLevel` — legacy development-time
+  heuristic over which controls are configured (`none` / `minimum` /
+  `recommended` / `exemplary`). It is not a conformance assessment
+  against any standard.
 
 ### `Decision`
 
@@ -23,8 +39,10 @@ Composes the four controls around one decision.
 |---|---|---|
 | `allowed` | `bool` | whether the governed action may execute |
 | `action` | `dict` | the governed action (post-clipping); execute this, never the raw proposal |
-| `trace` | `DecisionTrace` | the audit record for this decision |
-| `reason` | `str` | `""`, `"constraint_violation"`, `"safety_control_triggered"`, or `"timeout_to_safe_default"` |
+| `trace` | `DecisionTrace \| None` | the audit record for this decision |
+| `reason` | `str` | `""` when allowed; otherwise a denial code such as `"constraint_violation"`, `"safety_control_triggered"`, `"timeout_to_safe_default"`, `"proposal_failed:<type>"`, or an `AuthzReason` value on the authorization path |
+| `permit_id` | `str \| None` | authorization path only: one-use handle for `execute()` |
+| `authorization_receipt` | `Receipt \| None` | authorization path only: the decision receipt |
 
 ## `safeagentl.constraints`
 
@@ -32,7 +50,7 @@ Composes the four controls around one decision.
 
 One machine-readable rule on one action field. Operators: `gte`, `lte`,
 `gt`, `lt`, `eq`, `in`, `not_in`. `EnforcementMode.CLIP` is only valid for
-the four ordering operators; anything else raises
+`gte` and `lte` (the operators with a well-defined nearest bound); anything else raises
 `InvalidConstraintError` at construction. When `required=True`, the
 constraint rejects the action if the field is absent entirely; otherwise,
 missing fields are ignored for backward compatibility.
@@ -116,6 +134,39 @@ is_stale)` always answers, even mid-partition. `is_stale` property.
 
 `submit(message, priority)` and `dispatch_next()` / `drain()`. Priorities:
 `CRITICAL` > `HIGH` > `ROUTINE`; FIFO within a level.
+
+## `safeagentl.authorization` and `safeagentl.receipts`
+
+Optional delegation/authorization layer, unreleased on PyPI (install
+from a checkout of `main`; see README). Full threat model and limits in
+[authorization.md](authorization.md).
+
+- `Authority(keys, root_issuers, operations, receipt_sink, revocations=None, clock=None)`
+  — issues credentials and grants, checks them, admits executions.
+  Trusted host code only; never expose its admin methods as agent tools.
+- `register_principal(Principal(id, kind))`, `issue_credential(principal_id, ttl_seconds=300)`
+  — bearer credentials; a stolen credential impersonates until expiry.
+- `issue_root(credential, GrantSpec(subject, operations, limits, expires_at))`
+  and `delegate(credential, parent_id, spec)` — delegation is
+  narrower-only (operations subset, limits and expiry never widen), at
+  most two edges. Limits are per call, not cumulative.
+- `revoke(credential, grant_id, reason="")` — effective immediately,
+  cascades to descendants, rechecked at execution admission. A
+  revocation-store or receipt failure latches admissions closed.
+- `Operation(name, param_types, handler)` — exact parameter schema and
+  the registered handler a permit may invoke.
+- `SigningKeys.generate()` — separate credential and receipt keys;
+  identical keys are rejected.
+- `JsonlReceiptSink(path)` / `InMemoryReceiptSink()` — receipt storage;
+  the JSONL sink fsyncs each append.
+- `read_receipts(path)`, `verify_receipts(records, receipt_key, expected_head=None)`
+  — verify the hash chain and HMACs; tail truncation is only detected
+  against an independently retained `expected_head`, and a receipt-key
+  holder can rewrite the chain.
+- `ExecutionResult` — `status`, `permit_id`, `reason`, `value`, `receipt`.
+- `AuthzDenied` carries an `AuthzReason` code; `AuditWriteError` signals
+  a receipt could not be recorded (execution may already have occurred
+  for outcome receipts).
 
 ## `safeagentl.integrations.langchain`
 
