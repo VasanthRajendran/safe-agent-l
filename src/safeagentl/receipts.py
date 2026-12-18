@@ -374,12 +374,14 @@ def verify_receipts(
                 return fail("intent_action_mismatch", receipt.seq, index)
             if permit_id in intents:
                 return fail("duplicate_intent", receipt.seq, index)
+            assert isinstance(permit_id, str)
             intents[permit_id] = receipt.seq
         elif receipt.event == "EXECUTION_OUTCOME":
             if not isinstance(permit_id, str) or permit_id not in intents:
                 return fail("outcome_without_intent", receipt.seq, index)
             if permit_id in outcomes:
                 return fail("duplicate_outcome", receipt.seq, index)
+            assert isinstance(permit_id, str)
             outcomes[permit_id] = receipt.seq
         prev_hash = receipt.record_hash
 
