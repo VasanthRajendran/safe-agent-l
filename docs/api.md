@@ -69,6 +69,43 @@ missing fields are ignored for backward compatibility.
 `action` (post-enforcement), `original_action`, `applied_constraints`,
 `violations`, `allowed`.
 
+`ConstraintEngine(constraints=None, policy_document=None)` — pass a
+`PolicyDocument` instead of constraints to bind the engine to it: the
+engine's `policy_identity` is then the document identity and
+`add_constraint` refuses to drift it from the document. Passing both
+raises `ValueError`. `policy_document` and `constraints` properties expose
+the binding and a snapshot of the registered rules.
+
+## `safeagentl.policy`
+
+Validated, immutable policy documents; full guide in
+[policy-documents.md](policy-documents.md).
+
+### `PolicyDocument(policy_id, version, rules, schema_version=1, description="")`
+
+A named, versioned rule set. `rules` is a non-empty sequence of
+`PolicyRule` objects or rule mappings; rule IDs must be unique, and
+provably contradictory rules are rejected at construction.
+
+- `PolicyDocument.from_dict(data)` — build from a parsed mapping, rejecting
+  unknown/missing keys; `schema_version` must be explicit.
+- `PolicyDocument.from_constraints(policy_id, version, constraints, rule_ids)`
+  — convert in-code constraints; rule IDs are required, never generated.
+- `to_dict()` / `canonical_json()` — JSON-compatible dict (deep copy) and
+  the canonical rendering (sorted keys, rule order preserved).
+- `digest` (`sha256:<hex>`) and `identity`
+  (`<policy_id>@<version>#sha256:<hex>`); the digest is an identity, not a
+  signature.
+- `rule_ids`, `get_rule(rule_id)`, `constraints()`,
+  `to_constraint_engine()` — an engine bound to this document.
+
+### `PolicyRule(rule_id, field, op, bound, mode=EnforcementMode.REJECT, reason="", required=False)`
+
+One immutable rule with a stable `rule_id`. `bound` must be a JSON value
+with the shape its operator requires and is deep-frozen at construction.
+`from_dict(data)`, `to_dict()`, `to_constraint()`, and `canonical_json()`
+mirror the document methods.
+
 ## `safeagentl.explainability`
 
 ### `DecisionTrace(agent_id, input_state, applied_constraints, output, reasoning=[], …)`
@@ -190,5 +227,6 @@ has an argument with that name.
 | Exception | Raised by | When |
 |---|---|---|
 | `InvalidConstraintError` | `Constraint` | malformed rule at construction |
+| `PolicyValidationError` | `PolicyDocument`, `PolicyRule` | malformed or contradictory policy document; `path` locates the value |
 | `TraceIncompleteError` | `DecisionLogger.log` | trace below the completeness bar |
 | `ValueError` | `CircuitBreaker`, `AnomalyDetector`, `TimeoutToSafeDefault` | invalid configuration parameters |

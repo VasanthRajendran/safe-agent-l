@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 (with the pre-1.0 caveat that minor versions may contain breaking changes,
 which will always be listed here).
 
+## [Unreleased]
+
+### Added
+
+- Validated, immutable policy documents (`safeagentl.policy`): a named,
+  versioned rule set (`policy_id`, positive-integer `version`,
+  `schema_version` 1) with stable, unique rule IDs, strict schema
+  validation (unknown/missing keys, bound shapes per operator, empty
+  documents and provably contradictory rules rejected), canonical JSON
+  rendering, and a SHA-256 digest identity
+  (`<policy_id>@<version>#sha256:<digest>`). An engine built from a
+  document records that identity in every decision trace and refuses
+  `add_constraint`, so it cannot drift from the document it claims to
+  enforce. The digest is an identity, not a signature. Loading policy
+  documents from JSON text/files is not included yet; `from_dict` takes an
+  already-parsed mapping. See `docs/policy-documents.md`.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
