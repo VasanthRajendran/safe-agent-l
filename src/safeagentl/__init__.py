@@ -3,7 +3,8 @@
 Modules:
 
 * :mod:`safeagentl.constraints`     — constraint enforcement at the governed boundary
-* :mod:`safeagentl.policy`          — validated, immutable policy documents
+* :mod:`safeagentl.policy`          — validated, immutable policy documents,
+  strict JSON loading
 * :mod:`safeagentl.explainability`  — unsigned decision traces
 * :mod:`safeagentl.safety`          — independent safety layers and circuit breaker
 * :mod:`safeagentl.network`         — timeout-to-deny and last-known-good policy
@@ -41,7 +42,14 @@ from .constraints import (
 )
 from .explainability import DecisionLogger, DecisionTrace, TraceIncompleteError, TraceWriteError
 from .network import PartitionTolerantCache, Priority, PriorityRouter, TimeoutToSafeDefault
-from .policy import POLICY_SCHEMA_VERSION, PolicyDocument, PolicyRule, PolicyValidationError
+from .policy import (
+    DEFAULT_POLICY_JSON_MAX_BYTES,
+    POLICY_SCHEMA_VERSION,
+    PolicyDocument,
+    PolicyLoadError,
+    PolicyRule,
+    PolicyValidationError,
+)
 from .receipts import (
     AuditWriteError,
     InMemoryReceiptSink,
@@ -65,9 +73,11 @@ __all__ = [
     "EnforcementResult",
     "InvalidConstraintError",
     "POLICY_SCHEMA_VERSION",
+    "DEFAULT_POLICY_JSON_MAX_BYTES",
     "PolicyDocument",
     "PolicyRule",
     "PolicyValidationError",
+    "PolicyLoadError",
     "DecisionLogger",
     "DecisionTrace",
     "TraceIncompleteError",
