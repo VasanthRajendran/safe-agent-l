@@ -20,9 +20,17 @@ which will always be listed here).
   (`<policy_id>@<version>#sha256:<digest>`). An engine built from a
   document records that identity in every decision trace and refuses
   `add_constraint`, so it cannot drift from the document it claims to
-  enforce. The digest is an identity, not a signature. Loading policy
-  documents from JSON text/files is not included yet; `from_dict` takes an
-  already-parsed mapping. See `docs/policy-documents.md`.
+  enforce. The digest is an identity, not a signature. See
+  `docs/policy-documents.md`.
+- Strict JSON policy loading: `PolicyDocument.from_json(text_or_bytes)` and
+  `PolicyDocument.from_json_file(path)`, with a 1 MiB default size limit
+  (`DEFAULT_POLICY_JSON_MAX_BYTES`, overridable via `max_bytes=`; files are
+  read with a hard bound). Duplicate object keys at any depth, `NaN` /
+  `Infinity` and float-overflow literals, unpaired surrogates, non-UTF-8
+  bytes (including UTF-16/32 and a BOM), oversized integer literals, and
+  excessive nesting are rejected with the new `PolicyLoadError`; schema
+  violations still raise `PolicyValidationError`. JSON is the canonical
+  serialized form; YAML loading is not included.
 
 ## [0.3.0] - 2026-12-17
 

@@ -89,6 +89,12 @@ provably contradictory rules are rejected at construction.
 
 - `PolicyDocument.from_dict(data)` — build from a parsed mapping, rejecting
   unknown/missing keys; `schema_version` must be explicit.
+- `PolicyDocument.from_json(data, max_bytes=DEFAULT_POLICY_JSON_MAX_BYTES)`
+  / `PolicyDocument.from_json_file(path, max_bytes=...)` — strict JSON
+  loading from text/UTF-8 bytes or a file: size limit (1 MiB default),
+  duplicate-key, non-finite-number, unpaired-surrogate, and non-UTF-8
+  rejection, raising `PolicyLoadError` for load failures and
+  `PolicyValidationError` for schema violations.
 - `PolicyDocument.from_constraints(policy_id, version, constraints, rule_ids)`
   — convert in-code constraints; rule IDs are required, never generated.
 - `to_dict()` / `canonical_json()` — JSON-compatible dict (deep copy) and
@@ -228,5 +234,6 @@ has an argument with that name.
 |---|---|---|
 | `InvalidConstraintError` | `Constraint` | malformed rule at construction |
 | `PolicyValidationError` | `PolicyDocument`, `PolicyRule` | malformed or contradictory policy document; `path` locates the value |
+| `PolicyLoadError` | `PolicyDocument.from_json`, `from_json_file` | strict JSON load failure: oversized, non-UTF-8, duplicate keys, non-finite numbers, syntax errors |
 | `TraceIncompleteError` | `DecisionLogger.log` | trace below the completeness bar |
 | `ValueError` | `CircuitBreaker`, `AnomalyDetector`, `TimeoutToSafeDefault` | invalid configuration parameters |

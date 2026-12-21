@@ -80,6 +80,42 @@ Validation is a configuration check, not a satisfiability solver; anything
 it cannot prove empty is left to enforcement, which fails closed per
 decision.
 
+## Loading from JSON (strict)
+
+JSON is the canonical serialized form. `PolicyDocument.from_json(text_or_bytes)`
+and `PolicyDocument.from_json_file(path)` load it strictly — stricter than
+Python's default `json.loads`, because a policy file is a reviewed artifact
+and anything ambiguous in it should fail loudly instead of being
+reinterpreted:
+
+```python
+policy = PolicyDocument.from_json_file("pricing.policy.json")
+# or: PolicyDocument.from_json(Path("pricing.policy.json").read_bytes())
+```
+
+Rejected with `PolicyLoadError` (before schema validation, which still
+raises `PolicyValidationError` exactly as `from_dict` does):
+
+- input over the size limit — 1 MiB by default
+  (`DEFAULT_POLICY_JSON_MAX_BYTES`); pass `max_bytes=` explicitly for a
+  larger document. `from_json_file` reads at most `max_bytes + 1` bytes,
+  so an oversized file is rejected without being loaded whole. For `str`
+  input the limit applies to the UTF-8 encoding.
+- non-UTF-8 bytes, including UTF-16/UTF-32 (which `json.loads` would
+  silently auto-detect) and a UTF-8 byte-order mark;
+- duplicate object keys at any nesting level, instead of silently keeping
+  the last value (`{"version": 1, "version": 2}` is an error, not
+  version 2);
+- `NaN` / `Infinity` / `-Infinity` and numeric literals that overflow to
+  infinity (`1e999`) — not JSON, and not renderable in canonical form;
+- unpaired surrogates (`"\ud800"`), integer literals over 4300 digits, and
+  nesting over 200 levels;
+- ordinary JSON syntax errors, reported with line and column.
+
+A missing or unreadable file raises the usual `OSError`. Loading never
+fetches anything: no URLs, no includes, no environment substitution — the
+bytes you hand it are the whole policy.
+
 ## Canonical JSON and digest
 
 `policy.canonical_json()` renders the document with sorted object keys and
@@ -88,8 +124,8 @@ applies in order, so reordering rules is a policy change.
 `policy.digest` is `sha256:<hex>` over the UTF-8 encoding of that string,
 and `policy.identity` is `<policy_id>@<version>#<digest>`. Two documents
 are the same policy if and only if their digests match, and
-`PolicyDocument.from_dict(json.loads(policy.canonical_json()))` reproduces
-the document exactly.
+`PolicyDocument.from_json(policy.canonical_json())` reproduces the
+document exactly.
 
 The digest is an identity, not a signature: anyone can recompute it, so it
 detects accidental drift and names a policy exactly, but it does not prove
@@ -112,9 +148,9 @@ silently change meaning when rules are inserted or edited.
 
 ## Limits
 
-- This validates already-parsed mappings and in-code construction. Strict
-  loading from JSON text/files (duplicate-key and non-finite rejection,
-  size limits) is separate, planned work; nothing here reads files.
+- JSON is the only serialized form loaded. YAML policy loading is not
+  included; convert YAML to JSON with a trusted tool first if needed, and
+  review the JSON that actually gets loaded.
 - In schema 1, `field` is a literal top-level action key. Nested field
   paths are not interpreted.
 - `version` ordering is the author's convention; nothing here fetches,

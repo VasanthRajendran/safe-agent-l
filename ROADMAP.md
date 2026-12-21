@@ -9,7 +9,9 @@ something here matters to you — that is the main input for prioritization.
 - ~~**Publish to PyPI**~~ — shipped in 0.2.0; releases now publish
   automatically via Trusted Publishing (see RELEASING.md).
 - **Declarative policy loading**: define `ConstraintEngine` configurations
-  in YAML/JSON so policies can be reviewed and versioned outside code.
+  in JSON so policies can be reviewed and versioned outside code —
+  validated immutable policy documents with strict JSON loading landed in
+  the unreleased 0.4.0 work; optional YAML loading remains planned.
 - **More constraint operators**: regex match, length bounds, nested-field
   paths (`payment.amount`), cross-field rules.
 - **Async support**: `async def decide()` and an async-friendly

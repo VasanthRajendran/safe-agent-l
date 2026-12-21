@@ -11,10 +11,14 @@ policy governed a decision (see
 
 Scope limits, stated plainly:
 
-* This module validates documents that are already parsed Python mappings
-  (:meth:`PolicyDocument.from_dict`) or built in code. Strict loading from
-  JSON text/files (duplicate-key and non-finite rejection, size limits) is
-  separate work; nothing here reads files or parses text.
+* Documents can be built in code, from an already-parsed mapping
+  (:meth:`PolicyDocument.from_dict`), or loaded strictly from JSON text or
+  a JSON file (:meth:`PolicyDocument.from_json` /
+  :meth:`PolicyDocument.from_json_file`). JSON is the canonical serialized
+  form. The strict loader rejects duplicate object keys, non-finite
+  numbers, unpaired surrogates, and inputs over a size limit, rather than
+  silently accepting what Python's default JSON parser tolerates. YAML
+  loading is not included.
 * The digest is an *identity*, not a signature. Anyone can recompute it, so
   it detects accidental drift and names a policy exactly; it does not prove
   who authored the document. Authenticity needs signing or anchoring the
@@ -32,16 +36,35 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from .constraints import Constraint, ConstraintEngine, EnforcementMode, InvalidConstraintError
 
 #: The policy-document schema version this release reads and writes.
 POLICY_SCHEMA_VERSION = 1
+
+#: Default size cap for strict JSON policy loading, in bytes (1 MiB). A
+#: policy document is a reviewed configuration artifact, not a data dump;
+#: the cap keeps a hostile or accidental oversized input from being parsed
+#: at all. Callers with a legitimately larger document pass ``max_bytes``
+#: explicitly to :meth:`PolicyDocument.from_json` /
+#: :meth:`PolicyDocument.from_json_file`.
+DEFAULT_POLICY_JSON_MAX_BYTES = 1_048_576
+
+# Strict-loader structural caps, applied on top of the byte limit. A real
+# policy nests a handful of levels (document -> rules -> bound containers);
+# 200 is far above legitimate use and far below the interpreter recursion
+# limit, so deeply nested input fails with an explicit error instead of a
+# RecursionError. The integer-digit cap mirrors CPython's own default
+# int<->str conversion limit (4300 digits) on every supported Python, so a
+# document accepted on one version is accepted on all of them.
+_MAX_JSON_DEPTH = 200
+_MAX_INTEGER_DIGITS = 4300
 
 _SUPPORTED_SCHEMA_VERSIONS = (1,)
 
@@ -74,6 +97,129 @@ class PolicyValidationError(ValueError):
 
 def _fail(message: str, path: str) -> PolicyValidationError:
     return PolicyValidationError(message, path)
+
+
+class PolicyLoadError(ValueError):
+    """Raised when JSON text or a JSON file cannot be loaded strictly.
+
+    This covers failures *before* schema validation: input over the size
+    limit, non-UTF-8 bytes, a byte-order mark, JSON syntax errors,
+    duplicate object keys, non-finite numbers (``NaN``/``Infinity`` or a
+    literal that overflows to infinity), unpaired surrogates, and nesting
+    past the structural cap. A document that parses as strict JSON but
+    violates the policy schema raises :class:`PolicyValidationError`
+    instead. File-system failures (missing file, permissions) propagate
+    as the usual :class:`OSError`.
+    """
+
+
+def _validate_max_bytes(max_bytes: int) -> int:
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    return max_bytes
+
+
+def _object_without_duplicates(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    """``object_pairs_hook`` that rejects duplicate keys at any depth.
+
+    Python's default keeps the last value silently, so
+    ``{"version": 1, "version": 2}`` would load as version 2 while a human
+    reviewer reading the file sees two claims. For a policy artifact that
+    ambiguity is a defect, not a convenience.
+    """
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise PolicyLoadError(
+                f"duplicate object key {key!r}: strict JSON policy loading "
+                "rejects ambiguous documents instead of keeping the last value"
+            )
+        result[key] = value
+    return result
+
+
+def _reject_non_finite_constant(name: str) -> Any:
+    # parse_constant hook: called for NaN / Infinity / -Infinity, which
+    # Python's parser accepts by default even though they are not JSON.
+    raise PolicyLoadError(f"non-finite number {name!r} is not valid JSON and cannot appear in a policy document")
+
+
+def _parse_finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise PolicyLoadError(
+            f"number {text!r} overflows to a non-finite value and cannot appear in a policy document"
+        )
+    return value
+
+
+def _parse_bounded_int(text: str) -> int:
+    digits = text.lstrip("-")
+    if len(digits) > _MAX_INTEGER_DIGITS:
+        raise PolicyLoadError(
+            f"integer literal with {len(digits)} digits exceeds the "
+            f"{_MAX_INTEGER_DIGITS}-digit limit for policy documents"
+        )
+    return int(text)
+
+
+def _check_loaded_structure(value: Any) -> None:
+    """Reject unpaired surrogates and excessive nesting in parsed JSON.
+
+    ``"\\ud800"`` parses to a lone-surrogate string that is not valid
+    Unicode text: it cannot be encoded as UTF-8, so it could never appear
+    in the canonical rendering the digest is taken over. Reject it at load
+    time with an explicit error instead of failing later inside digest
+    computation. Iterative, so the check itself cannot overflow the stack
+    on the deeply nested input it exists to reject.
+    """
+    stack: List[Tuple[Any, int]] = [(value, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise PolicyLoadError(
+                f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy document "
+                "nests only a handful of levels (document, rules, bound values)"
+            )
+        if isinstance(node, str):
+            for char in node:
+                if "\ud800" <= char <= "\udfff":
+                    raise PolicyLoadError(
+                        "string contains an unpaired surrogate (for example a "
+                        "lone \\ud800 escape), which is not valid Unicode text "
+                        "and cannot be rendered in canonical JSON"
+                    )
+        elif isinstance(node, dict):
+            for key, item in node.items():
+                stack.append((key, depth + 1))
+                stack.append((item, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                stack.append((item, depth + 1))
+
+
+def _load_strict_json(text: str) -> Any:
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_object_without_duplicates,
+            parse_constant=_reject_non_finite_constant,
+            parse_float=_parse_finite_float,
+            parse_int=_parse_bounded_int,
+        )
+    except PolicyLoadError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise PolicyLoadError(
+            f"invalid JSON at line {exc.lineno} column {exc.colno}: {exc.msg}"
+        ) from exc
+    except RecursionError:
+        raise PolicyLoadError(
+            f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy document "
+            "nests only a handful of levels (document, rules, bound values)"
+        ) from None
+    _check_loaded_structure(parsed)
+    return parsed
 
 
 def _validate_id(value: Any, path: str, label: str) -> str:
@@ -524,6 +670,115 @@ class PolicyDocument:
         )
 
     @classmethod
+    def from_json(
+        cls,
+        data: Union[str, bytes, bytearray],
+        *,
+        max_bytes: int = DEFAULT_POLICY_JSON_MAX_BYTES,
+    ) -> "PolicyDocument":
+        """Load a document strictly from JSON text or UTF-8 bytes.
+
+        Stricter than :func:`json.loads`, deliberately: a policy document
+        is a reviewed artifact whose bytes a human approved, so anything
+        ambiguous or unrenderable is rejected instead of reinterpreted.
+
+        * Input larger than ``max_bytes`` (default
+          :data:`DEFAULT_POLICY_JSON_MAX_BYTES`, 1 MiB) is rejected before
+          parsing. For ``str`` input the limit applies to its UTF-8
+          encoding.
+        * ``bytes`` must be UTF-8. UTF-16/UTF-32 (which
+          :func:`json.loads` would auto-detect) and a UTF-8 byte-order
+          mark are rejected.
+        * Duplicate object keys at any nesting level are rejected instead
+          of silently keeping the last value.
+        * ``NaN``/``Infinity``/``-Infinity`` and numeric literals that
+          overflow to infinity (``1e999``) are rejected; they are not JSON
+          and could not be rendered canonically.
+        * Unpaired surrogates (``"\\ud800"``), integer literals over 4300
+          digits, and nesting over 200 levels are rejected.
+
+        Load failures raise :class:`PolicyLoadError`; a document that
+        parses but violates the schema raises
+        :class:`PolicyValidationError`, exactly as :meth:`from_dict` does.
+        ``PolicyDocument.from_json(doc.canonical_json()) == doc``.
+        """
+        _validate_max_bytes(max_bytes)
+        if isinstance(data, (bytes, bytearray)):
+            if len(data) > max_bytes:
+                raise PolicyLoadError(
+                    f"policy JSON is {len(data)} bytes, over the {max_bytes}-byte "
+                    "limit; pass max_bytes explicitly for a larger document"
+                )
+            try:
+                text = bytes(data).decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise PolicyLoadError(
+                    f"policy JSON is not valid UTF-8 ({exc}); UTF-16/UTF-32 "
+                    "input is not accepted, re-encode the document as UTF-8"
+                ) from exc
+        elif isinstance(data, str):
+            try:
+                encoded = data.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise PolicyLoadError(
+                    f"policy JSON text is not encodable as UTF-8 ({exc}); "
+                    "it likely contains unpaired surrogates"
+                ) from exc
+            if len(encoded) > max_bytes:
+                raise PolicyLoadError(
+                    f"policy JSON is {len(encoded)} bytes when encoded as "
+                    f"UTF-8, over the {max_bytes}-byte limit; pass max_bytes "
+                    "explicitly for a larger document"
+                )
+            text = data
+        else:
+            raise TypeError(
+                f"from_json expects str or bytes, got {type(data).__name__}; "
+                "use from_dict for an already-parsed mapping"
+            )
+        if text.startswith("\ufeff"):
+            raise PolicyLoadError(
+                "policy JSON starts with a byte-order mark; save the document "
+                "as UTF-8 without a BOM"
+            )
+        parsed = _load_strict_json(text)
+        try:
+            return cls.from_dict(parsed)
+        except RecursionError:
+            raise PolicyLoadError(
+                f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy "
+                "document nests only a handful of levels (document, rules, "
+                "bound values)"
+            ) from None
+
+    @classmethod
+    def from_json_file(
+        cls,
+        path: Union[str, "os.PathLike[str]"],
+        *,
+        max_bytes: int = DEFAULT_POLICY_JSON_MAX_BYTES,
+    ) -> "PolicyDocument":
+        """Load a document strictly from a UTF-8 JSON file.
+
+        The file is read with a hard bound: at most ``max_bytes + 1`` bytes
+        are read, so an oversized file is rejected by size without being
+        loaded into memory whole. All :meth:`from_json` strictness applies.
+        A missing or unreadable file raises the usual :class:`OSError`;
+        content problems raise :class:`PolicyLoadError` or
+        :class:`PolicyValidationError`.
+        """
+        _validate_max_bytes(max_bytes)
+        with open(path, "rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise PolicyLoadError(
+                f"policy JSON file {os.fspath(path)!r} is over the "
+                f"{max_bytes}-byte limit; pass max_bytes explicitly for a "
+                "larger document"
+            )
+        return cls.from_json(raw, max_bytes=max_bytes)
+
+    @classmethod
     def from_constraints(
         cls,
         policy_id: str,
@@ -582,7 +837,7 @@ class PolicyDocument:
         """The canonical JSON rendering the digest is taken over.
 
         Object keys are sorted, whitespace is minimal, and rule order is
-        preserved. ``PolicyDocument.from_dict(json.loads(doc.canonical_json()))``
+        preserved. ``PolicyDocument.from_json(doc.canonical_json())``
         reproduces ``doc`` exactly.
         """
         return _canonical_json(self.to_dict())
