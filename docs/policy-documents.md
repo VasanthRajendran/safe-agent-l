@@ -146,6 +146,68 @@ converts in-code constraints; rule IDs are required explicitly, never
 auto-generated, because an ID invented from position or content would
 silently change meaning when rules are inserted or edited.
 
+## Refreshable snapshots (`PolicyStore`)
+
+`PolicyStore` holds one validated document and swaps it atomically when
+a refresh succeeds, so a long-running agent can pick up new policy
+without restarting — and keep enforcing the last-known-good policy when
+refresh fails:
+
+```python
+from safeagentl import PolicyDocument, PolicyStore, SafeAgent
+
+store = PolicyStore(
+    PolicyDocument.from_json_file("pricing.policy.json"),
+    max_stale_seconds=900,          # deny once policy is 15 min unconfirmed
+)
+agent = SafeAgent(agent_id="pricing-agent", policy_store=store)
+
+# Caller-driven refresh, on whatever cadence/transport you already have:
+result = store.refresh_json_file("pricing.policy.json")
+if not result.success:
+    log.warning("policy refresh failed, last-known-good active: %s", result.error)
+# or: store.refresh(lambda: PolicyDocument.from_json(fetch_bytes()))
+# or: store.update(document_built_elsewhere)
+```
+
+Semantics:
+
+- **One snapshot per decision.** `decide()` captures exactly one
+  snapshot at its start and enforces it for the whole decision. A
+  refresh landing while the proposal function runs does not change the
+  rules mid-decision; the next decision sees the new document. Traces
+  record `policy_identity`, `policy_generation`, `policy_age_seconds`,
+  `policy_stale`, and `policy_loaded_at` for the captured snapshot.
+- **Last-known-good through failures.** A loader exception, a missing
+  or malformed file, a schema-invalid document, a document for a
+  different `policy_id`, a version rollback, or a same-version document
+  with different content is a failed refresh: the active document is
+  untouched, `consecutive_refresh_failures` / `last_refresh_error`
+  record what happened, and the returned `PolicyRefreshResult` reports
+  `success=False` instead of raising into your refresh loop. A
+  deliberate rollback or same-version replacement needs
+  `allow_rollback=True`; a different `policy_id` is rejected even then
+  (that is a different policy, not a new version — build a new store).
+- **Re-confirmation resets freshness.** Refreshing with the identical
+  document succeeds without a swap and resets the age clock: the
+  source has just confirmed this exact policy is current.
+- **Stale limit.** With `max_stale_seconds` set, a snapshot captured
+  past the limit (age measured on a monotonic clock; age exactly equal
+  to the limit is not stale) makes `decide()` deny with reason
+  `"policy_stale"` without calling the proposal function — on the
+  authorized path too, with a `policy_stale` decision receipt and no
+  permit. Without a limit, snapshots are never stale and freshness is
+  recorded only. The limit is a deployment trade-off: too short denies
+  during brief outages, too long enforces superseded rules during a
+  partition.
+- The store starts from an already-validated document; there is no
+  empty state that would silently allow everything. It spawns no
+  thread and fetches nothing — refresh timing and transport are the
+  caller's. Concurrent refreshes are serialized and snapshot capture
+  never waits on a slow loader. `SafeAgent` rejects combining
+  `policy_store` with `constraint_engine` or the older caller-managed
+  `policy_cache`: exactly one source governs a decision.
+
 ## Limits
 
 - JSON is the only serialized form loaded. YAML policy loading is not
@@ -153,5 +215,17 @@ silently change meaning when rules are inserted or edited.
   review the JSON that actually gets loaded.
 - In schema 1, `field` is a literal top-level action key. Nested field
   paths are not interpreted.
-- `version` ordering is the author's convention; nothing here fetches,
-  refreshes, or compares policy versions at decision time.
+- `version` ordering is the author's convention. `PolicyStore` compares
+  versions only to reject rollbacks and same-version replacements; it
+  cannot tell whether a newer version is *correct*, and the digest is
+  an identity, not a signature, so refresh-source authenticity is the
+  caller's responsibility.
+- Staleness is evaluated when the decision captures its snapshot. A
+  proposal step that runs past the stale limit does not retroactively
+  stale the decision, and on the authorized path a permit issued under
+  a fresh snapshot is not rechecked against policy freshness at
+  `execute()` time (revocation and grant limits are). Keep permit
+  lifetimes and the stale limit consistent with that.
+- The store is in-process state. A restart starts from whatever initial
+  document the caller loads; nothing here persists or distributes
+  policy.

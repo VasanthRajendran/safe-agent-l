@@ -61,6 +61,15 @@ class DecisionTrace:
     reason: str = ""
     original_action: Optional[Dict[str, Any]] = None
     policy_identity: str = ""
+    # Policy freshness at capture time, populated when the decision was
+    # governed by a PolicyStore snapshot; left as None for a fixed
+    # constraint engine, where there is no refresh lifecycle to report.
+    # policy_age_seconds is measured on a monotonic clock at capture;
+    # policy_loaded_at is the wall-clock load/re-confirmation time.
+    policy_generation: Optional[int] = None
+    policy_age_seconds: Optional[float] = None
+    policy_stale: Optional[bool] = None
+    policy_loaded_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         # Snapshot isolation: a trace is an audit record. Deep-copy the
