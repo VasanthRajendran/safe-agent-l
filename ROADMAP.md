@@ -10,8 +10,10 @@ something here matters to you — that is the main input for prioritization.
   automatically via Trusted Publishing (see RELEASING.md).
 - **Declarative policy loading**: define `ConstraintEngine` configurations
   in JSON so policies can be reviewed and versioned outside code —
-  validated immutable policy documents with strict JSON loading landed in
-  the unreleased 0.4.0 work; optional YAML loading remains planned.
+  validated immutable policy documents with strict JSON loading and
+  refreshable last-known-good policy snapshots (stale-limit denial)
+  landed in the unreleased 0.4.0 work; optional YAML loading remains
+  planned.
 - **More constraint operators**: regex match, length bounds, nested-field
   paths (`payment.amount`), cross-field rules.
 - **Async support**: `async def decide()` and an async-friendly
@@ -27,8 +29,9 @@ something here matters to you — that is the main input for prioritization.
   AutoGen, kept out of the core so the base library stays dependency-free.
 - **OpenTelemetry trace emission** for decision traces, so audit events land
   in existing observability pipelines.
-- **Policy versioning**: record which policy version governed each decision
-  in its trace.
+- ~~**Policy versioning**~~ — traces record the governing policy
+  identity (and, for `PolicyStore` decisions, generation, age, and
+  staleness) in the unreleased 0.4.0 work.
 
 ## Longer term / exploratory
 

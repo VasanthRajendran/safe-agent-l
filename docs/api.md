@@ -7,7 +7,7 @@ this page is the map.
 
 ## `safeagentl.agent`
 
-### `SafeAgent(agent_id, constraint_engine=None, logger=None, safety_stack=None, policy_cache=None, timeout_guard=None, authorization=None)`
+### `SafeAgent(agent_id, constraint_engine=None, logger=None, safety_stack=None, policy_cache=None, timeout_guard=None, authorization=None, policy_store=None)`
 
 Composes the four controls around one decision. Passing an
 `authorization.Authority` enables the optional delegation/authorization
@@ -28,6 +28,14 @@ layer (see [authorization.md](authorization.md)).
   `receipt`. Only available when authorization is configured. This is
   the only path the authorization layer enforces; calling a handler
   directly bypasses it.
+- With `policy_store` (a `PolicyStore`, below), each `decide()` captures
+  exactly one policy snapshot at its start and enforces it for the whole
+  decision; a snapshot past the store's stale limit denies with reason
+  `"policy_stale"` without calling `propose_fn` (authorized path
+  included, with a `policy_stale` receipt and no permit). Combining
+  `policy_store` with `constraint_engine` or `policy_cache` raises
+  `ValueError`. The `constraint_engine` property then reports the active
+  snapshot's engine and cannot be assigned.
 - `assess_conformance() -> ConformanceLevel` — legacy development-time
   heuristic over which controls are configured (`none` / `minimum` /
   `recommended` / `exemplary`). It is not a conformance assessment
@@ -40,7 +48,7 @@ layer (see [authorization.md](authorization.md)).
 | `allowed` | `bool` | whether the governed action may execute |
 | `action` | `dict` | the governed action (post-clipping); execute this, never the raw proposal |
 | `trace` | `DecisionTrace \| None` | the audit record for this decision |
-| `reason` | `str` | `""` when allowed; otherwise a denial code such as `"constraint_violation"`, `"safety_control_triggered"`, `"timeout_to_safe_default"`, `"proposal_failed:<type>"`, or an `AuthzReason` value on the authorization path |
+| `reason` | `str` | `""` when allowed; otherwise a denial code such as `"constraint_violation"`, `"safety_control_triggered"`, `"timeout_to_safe_default"`, `"policy_stale"`, `"proposal_failed:<type>"`, or an `AuthzReason` value on the authorization path |
 | `permit_id` | `str \| None` | authorization path only: one-use handle for `execute()` |
 | `authorization_receipt` | `Receipt \| None` | authorization path only: the decision receipt |
 
@@ -105,6 +113,37 @@ provably contradictory rules are rejected at construction.
 - `rule_ids`, `get_rule(rule_id)`, `constraints()`,
   `to_constraint_engine()` — an engine bound to this document.
 
+### `PolicyStore(initial, max_stale_seconds=None, monotonic_clock=time.monotonic, wall_clock=time.time)`
+
+Holds the active policy document and refreshes it fail-closed; full
+guide in [policy-documents.md](policy-documents.md). Starts from an
+already-validated document (no empty allow-all state), spawns no
+thread, and fetches nothing.
+
+- `snapshot() -> PolicySnapshot` — capture the active document and its
+  freshness atomically: `document`, `engine`, `generation`,
+  `loaded_at`, `age_seconds` (monotonic, at capture), `stale` (only
+  with `max_stale_seconds` set and age past it), `identity`.
+- `refresh(loader, allow_rollback=False) -> PolicyRefreshResult` — run
+  `loader()` and apply its document. Loader exceptions, a wrong
+  `policy_id`, a version rollback, or a same-version document with
+  different content preserve the last-known-good document and return
+  `success=False` with `error` set, instead of raising. The identical
+  document re-confirms freshness without a swap. A newer version swaps
+  atomically (`changed=True`, generation increments).
+- `update(document, allow_rollback=False)`,
+  `refresh_json(data, max_bytes=...)`,
+  `refresh_json_file(path, max_bytes=...)` — the same refresh rules for
+  a document built elsewhere or strict-JSON sources; file/parse/schema
+  failures are failed refreshes, not exceptions.
+- `current_document`, `policy_id`, `generation`,
+  `consecutive_refresh_failures`, `last_refresh_error`,
+  `last_refresh_attempt_at`, `last_successful_refresh_at`,
+  `max_stale_seconds` — operator-facing state.
+
+`PolicyRefreshResult` fields: `success`, `changed`, `snapshot` (the
+active policy after the attempt), `error`.
+
 ### `PolicyRule(rule_id, field, op, bound, mode=EnforcementMode.REJECT, reason="", required=False)`
 
 One immutable rule with a stable `rule_id`. `bound` must be a JSON value
@@ -118,7 +157,11 @@ mirror the document methods.
 
 One reconstructable decision record. `decision_id` and `timestamp` are
 auto-generated. `completeness_score() -> float` reports the fraction of
-required fields present; `to_dict()` serializes for export.
+required fields present; `to_dict()` serializes for export. Decisions
+governed by a `PolicyStore` snapshot also carry `policy_identity`,
+`policy_generation`, `policy_age_seconds`, `policy_stale`, and
+`policy_loaded_at`; with a fixed constraint engine the freshness fields
+are `None`.
 
 ### `DecisionLogger(retention_seconds=None, min_completeness=1.0, sink_path=None)`
 

@@ -77,6 +77,7 @@ class AuthzReason(str, Enum):
     PERMIT_USED = "permit_used"
     AUDIT_UNAVAILABLE = "audit_unavailable"
     ACTION_CHANGED = "action_changed"
+    POLICY_STALE = "policy_stale"
 
 
 class AuthorizationError(Exception):

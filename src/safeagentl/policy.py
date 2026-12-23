@@ -23,6 +23,12 @@ Scope limits, stated plainly:
   it detects accidental drift and names a policy exactly; it does not prove
   who authored the document. Authenticity needs signing or anchoring the
   digest somewhere trusted, outside this module.
+* :class:`PolicyStore` holds one validated document at a time and swaps it
+  atomically on a successful refresh. A failed refresh (loader error,
+  invalid document, wrong ``policy_id``, version rollback, or a same-version
+  document with different content) preserves the last-known-good document
+  and records the failure. The store never fetches on its own: the caller
+  supplies the loader and decides when to refresh.
 * In schema 1 a rule's ``field`` is a literal top-level action key. Nested
   field paths are not interpreted.
 * Bounds must be JSON values (``None``, bool, int, finite float, str, list,
@@ -38,10 +44,12 @@ import json
 import math
 import os
 import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .constraints import Constraint, ConstraintEngine, EnforcementMode, InvalidConstraintError
 
@@ -868,3 +876,365 @@ class PolicyDocument:
 
     def __hash__(self) -> int:
         return hash(self.canonical_json())
+
+
+@dataclass(frozen=True)
+class PolicySnapshot:
+    """One policy document captured for one decision, with its freshness.
+
+    A snapshot is the unit of consistency: ``SafeAgent`` captures exactly
+    one snapshot at the start of ``decide()`` and enforces
+    :attr:`engine` for the whole decision, so a refresh that lands while
+    the proposal function is running cannot change the rules halfway
+    through a decision. The next decision captures the new document.
+
+    ``age_seconds`` and ``stale`` are evaluated at capture time.
+    ``stale`` is true only when the store was configured with
+    ``max_stale_seconds`` and the age at capture exceeded it (an age
+    exactly equal to the limit is not stale). ``loaded_at`` is the
+    wall-clock time the document last loaded or was last confirmed by a
+    successful refresh; age is measured on a monotonic clock, so
+    wall-clock adjustments do not change freshness.
+    """
+
+    document: PolicyDocument
+    engine: ConstraintEngine = field(compare=False, repr=False)
+    generation: int = 1
+    loaded_at: float = 0.0
+    age_seconds: float = 0.0
+    stale: bool = False
+    max_stale_seconds: Optional[float] = None
+    consecutive_refresh_failures: int = 0
+    last_refresh_error: Optional[str] = None
+
+    @property
+    def identity(self) -> str:
+        """The captured document's identity, as recorded in traces."""
+        return self.document.identity
+
+    @property
+    def policy_id(self) -> str:
+        return self.document.policy_id
+
+    @property
+    def version(self) -> int:
+        return self.document.version
+
+
+@dataclass(frozen=True)
+class PolicyRefreshResult:
+    """The outcome of one refresh attempt.
+
+    ``success`` is true when the loader produced an acceptable document
+    (including the identical document, which re-confirms freshness
+    without changing policy). ``changed`` is true only when a different
+    document was swapped in. On failure ``error`` says why and
+    ``snapshot`` is the preserved last-known-good policy: a failed
+    refresh never leaves the store empty or half-updated.
+    """
+
+    success: bool
+    changed: bool
+    snapshot: PolicySnapshot
+    error: Optional[str] = None
+
+
+def _validate_seconds(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be a positive finite number of seconds, got {value!r}")
+    return float(value)
+
+
+class PolicyStore:
+    """Holds the active policy document and refreshes it fail-closed.
+
+    The store starts from an already-validated ``initial`` document:
+    there is no empty state that would silently allow everything, so a
+    caller whose first load fails never gets a store at all. Refresh is
+    caller-driven (the store spawns no thread and fetches nothing):
+    call :meth:`refresh` with a loader, :meth:`refresh_json_file` for a
+    policy file, or :meth:`update` with a document built elsewhere.
+
+    Refresh semantics, all preserving the last-known-good document:
+
+    * A loader exception, a non-:class:`PolicyDocument` result, a
+      document for a different ``policy_id``, a version rollback, or a
+      same-version document whose content differs from the active one
+      is a failed refresh: the active document is untouched, the
+      failure is counted in ``consecutive_refresh_failures`` and
+      described in ``last_refresh_error``, and the returned
+      :class:`PolicyRefreshResult` reports ``success=False`` instead of
+      raising into the caller's refresh loop. Pass
+      ``allow_rollback=True`` for a deliberate, operator-approved
+      rollback (or same-version replacement); a different ``policy_id``
+      is rejected even then, because that is a different policy, not a
+      new version of this one.
+    * Refreshing with the identical document succeeds without a swap
+      and resets the freshness clock: the source has re-confirmed that
+      this exact policy is current.
+    * A newer version swaps atomically. Decisions already in flight
+      keep the snapshot they captured; later decisions see the new
+      document. Concurrent refreshes are serialized, and the loader
+      runs outside the snapshot lock, so capturing a snapshot never
+      waits on a slow loader. The loader must not call back into this
+      store's refresh methods.
+
+    ``max_stale_seconds`` bounds how long the last-known-good document
+    may govern decisions without a successful refresh. With it set, a
+    snapshot captured past the limit is ``stale`` and ``SafeAgent``
+    denies with reason ``"policy_stale"`` rather than enforcing a
+    policy that may have been superseded during a partition. Without
+    it, snapshots are never stale and freshness is recorded only.
+    Choosing the limit is a deployment decision: too short denies
+    during brief outages, too long enforces superseded rules.
+
+    Age is measured on ``monotonic_clock`` and ``loaded_at`` on
+    ``wall_clock``; both are injectable for tests. A clock returning a
+    non-finite value raises ``ValueError`` rather than producing a
+    snapshot of unknown freshness.
+    """
+
+    def __init__(
+        self,
+        initial: PolicyDocument,
+        *,
+        max_stale_seconds: Optional[float] = None,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        if not isinstance(initial, PolicyDocument):
+            raise TypeError(
+                f"initial must be a PolicyDocument, got {type(initial).__name__}; "
+                "load and validate the first policy before constructing the store"
+            )
+        if not callable(monotonic_clock) or not callable(wall_clock):
+            raise TypeError("monotonic_clock and wall_clock must be callable")
+        self._max_stale_seconds = (
+            None if max_stale_seconds is None else _validate_seconds(max_stale_seconds, "max_stale_seconds")
+        )
+        self._monotonic_clock = monotonic_clock
+        self._wall_clock = wall_clock
+        self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._document = initial
+        self._engine = initial.to_constraint_engine()
+        self._generation = 1
+        self._loaded_monotonic = self._now(self._monotonic_clock, "monotonic_clock")
+        self._loaded_at = self._now(self._wall_clock, "wall_clock")
+        self._last_refresh_attempt_at: Optional[float] = None
+        self._last_successful_refresh_at: Optional[float] = self._loaded_at
+        self._consecutive_refresh_failures = 0
+        self._last_refresh_error: Optional[str] = None
+
+    @staticmethod
+    def _now(clock: Callable[[], float], label: str) -> float:
+        value = clock()
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(f"{label} returned a non-finite time: {value!r}")
+        return float(value)
+
+    @property
+    def policy_id(self) -> str:
+        with self._lock:
+            return self._document.policy_id
+
+    @property
+    def max_stale_seconds(self) -> Optional[float]:
+        return self._max_stale_seconds
+
+    @property
+    def current_document(self) -> PolicyDocument:
+        """The active (last-known-good) document."""
+        with self._lock:
+            return self._document
+
+    @property
+    def generation(self) -> int:
+        """How many distinct documents have been active, counting the initial."""
+        with self._lock:
+            return self._generation
+
+    @property
+    def consecutive_refresh_failures(self) -> int:
+        with self._lock:
+            return self._consecutive_refresh_failures
+
+    @property
+    def last_refresh_error(self) -> Optional[str]:
+        with self._lock:
+            return self._last_refresh_error
+
+    @property
+    def last_refresh_attempt_at(self) -> Optional[float]:
+        with self._lock:
+            return self._last_refresh_attempt_at
+
+    @property
+    def last_successful_refresh_at(self) -> Optional[float]:
+        with self._lock:
+            return self._last_successful_refresh_at
+
+    def snapshot(self) -> PolicySnapshot:
+        """Capture the active document and its freshness, atomically.
+
+        This is the one capture a decision is governed by; see
+        :class:`PolicySnapshot`.
+        """
+        now = self._now(self._monotonic_clock, "monotonic_clock")
+        with self._lock:
+            return self._snapshot_locked(now)
+
+    def _snapshot_locked(self, now_monotonic: float) -> PolicySnapshot:
+        age = max(0.0, now_monotonic - self._loaded_monotonic)
+        return PolicySnapshot(
+            document=self._document,
+            engine=self._engine,
+            generation=self._generation,
+            loaded_at=self._loaded_at,
+            age_seconds=age,
+            stale=self._max_stale_seconds is not None and age > self._max_stale_seconds,
+            max_stale_seconds=self._max_stale_seconds,
+            consecutive_refresh_failures=self._consecutive_refresh_failures,
+            last_refresh_error=self._last_refresh_error,
+        )
+
+    def update(
+        self, document: PolicyDocument, *, allow_rollback: bool = False
+    ) -> PolicyRefreshResult:
+        """Offer a candidate document; swap it in only if it is acceptable.
+
+        See the class docstring for the acceptance rules. Rejection is
+        reported in the result, not raised, and preserves the
+        last-known-good document.
+        """
+        with self._refresh_lock:
+            return self._apply(document, allow_rollback=allow_rollback)
+
+    def refresh(
+        self,
+        loader: Callable[[], PolicyDocument],
+        *,
+        allow_rollback: bool = False,
+    ) -> PolicyRefreshResult:
+        """Run ``loader`` and apply its document under the refresh rules.
+
+        A loader exception is a failed refresh (last-known-good
+        preserved, failure recorded), not an exception into the
+        caller's refresh loop. ``KeyboardInterrupt`` and other
+        ``BaseException``\\ s still propagate.
+        """
+        if not callable(loader):
+            raise TypeError(f"loader must be callable, got {type(loader).__name__}")
+        with self._refresh_lock:
+            try:
+                candidate = loader()
+            except Exception as exc:
+                return self._record_failure(f"{type(exc).__name__}: {exc}")
+            return self._apply(candidate, allow_rollback=allow_rollback)
+
+    def refresh_json(
+        self,
+        data: Union[str, bytes, bytearray],
+        *,
+        max_bytes: int = DEFAULT_POLICY_JSON_MAX_BYTES,
+        allow_rollback: bool = False,
+    ) -> PolicyRefreshResult:
+        """Refresh from strict JSON text/bytes (see ``PolicyDocument.from_json``)."""
+        return self.refresh(
+            lambda: PolicyDocument.from_json(data, max_bytes=max_bytes),
+            allow_rollback=allow_rollback,
+        )
+
+    def refresh_json_file(
+        self,
+        path: Union[str, "os.PathLike[str]"],
+        *,
+        max_bytes: int = DEFAULT_POLICY_JSON_MAX_BYTES,
+        allow_rollback: bool = False,
+    ) -> PolicyRefreshResult:
+        """Refresh from a strict JSON policy file.
+
+        A missing, oversized, malformed, or schema-invalid file is a
+        failed refresh: the last-known-good document stays active and
+        the failure is recorded, instead of the file error crashing
+        the refresh loop or, worse, being read as an empty policy.
+        """
+        return self.refresh(
+            lambda: PolicyDocument.from_json_file(path, max_bytes=max_bytes),
+            allow_rollback=allow_rollback,
+        )
+
+    def _apply(self, candidate: Any, *, allow_rollback: bool) -> PolicyRefreshResult:
+        # Caller holds _refresh_lock, so acceptance checks and the swap
+        # are one serialized step against other refreshes. The snapshot
+        # lock is held only for the state read/swap itself.
+        if not isinstance(candidate, PolicyDocument):
+            return self._record_failure(
+                f"TypeError: refresh produced {type(candidate).__name__}, not a PolicyDocument"
+            )
+        with self._lock:
+            current = self._document
+        if candidate.policy_id != current.policy_id:
+            return self._record_failure(
+                f"policy_id mismatch: store holds {current.policy_id!r}, "
+                f"refresh produced {candidate.policy_id!r}; a different policy "
+                "needs a new store, not a refresh"
+            )
+        if candidate.digest == current.digest:
+            return self._record_success(changed=False)
+        if not allow_rollback and candidate.version < current.version:
+            return self._record_failure(
+                f"version rollback rejected: active version is {current.version}, "
+                f"refresh produced version {candidate.version}; pass "
+                "allow_rollback=True for a deliberate operator-approved rollback"
+            )
+        if not allow_rollback and candidate.version == current.version:
+            return self._record_failure(
+                f"same-version replacement rejected: version {current.version} is "
+                "already active with different content; increment the version, "
+                "or pass allow_rollback=True for a deliberate replacement"
+            )
+        # Build the engine before the swap so a construction failure
+        # cannot leave the store half-updated. (A validated document's
+        # engine construction is not expected to fail.)
+        engine = candidate.to_constraint_engine()
+        now_monotonic = self._now(self._monotonic_clock, "monotonic_clock")
+        now_wall = self._now(self._wall_clock, "wall_clock")
+        with self._lock:
+            self._document = candidate
+            self._engine = engine
+            self._generation += 1
+            self._loaded_monotonic = now_monotonic
+            self._loaded_at = now_wall
+            self._last_refresh_attempt_at = now_wall
+            self._last_successful_refresh_at = now_wall
+            self._consecutive_refresh_failures = 0
+            self._last_refresh_error = None
+            snapshot = self._snapshot_locked(now_monotonic)
+        return PolicyRefreshResult(success=True, changed=True, snapshot=snapshot)
+
+    def _record_success(self, *, changed: bool) -> PolicyRefreshResult:
+        # Identical-document re-confirmation: policy does not change,
+        # but the freshness clock resets because the source has just
+        # confirmed this exact document is current.
+        now_monotonic = self._now(self._monotonic_clock, "monotonic_clock")
+        now_wall = self._now(self._wall_clock, "wall_clock")
+        with self._lock:
+            self._loaded_monotonic = now_monotonic
+            self._loaded_at = now_wall
+            self._last_refresh_attempt_at = now_wall
+            self._last_successful_refresh_at = now_wall
+            self._consecutive_refresh_failures = 0
+            self._last_refresh_error = None
+            snapshot = self._snapshot_locked(now_monotonic)
+        return PolicyRefreshResult(success=True, changed=changed, snapshot=snapshot)
+
+    def _record_failure(self, error: str) -> PolicyRefreshResult:
+        now_wall = self._now(self._wall_clock, "wall_clock")
+        now_monotonic = self._now(self._monotonic_clock, "monotonic_clock")
+        with self._lock:
+            self._last_refresh_attempt_at = now_wall
+            self._consecutive_refresh_failures += 1
+            self._last_refresh_error = error
+            snapshot = self._snapshot_locked(now_monotonic)
+        return PolicyRefreshResult(success=False, changed=False, snapshot=snapshot, error=error)

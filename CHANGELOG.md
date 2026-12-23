@@ -11,6 +11,24 @@ which will always be listed here).
 
 ### Added
 
+- Refreshable policy snapshots (`PolicyStore`, `PolicySnapshot`,
+  `PolicyRefreshResult`): a store holds one validated policy document
+  and swaps it atomically on a successful caller-driven refresh
+  (`refresh(loader)`, `refresh_json`, `refresh_json_file`, `update`).
+  Loader/file/schema failures, a wrong `policy_id`, version rollbacks,
+  and same-version replacements preserve the last-known-good document
+  and are reported in the result (with `consecutive_refresh_failures` /
+  `last_refresh_error`) instead of raising; refreshing with the
+  identical document re-confirms freshness. `SafeAgent(policy_store=...)`
+  captures exactly one snapshot per decision, records policy identity,
+  generation, age, and staleness in the trace, and — with
+  `max_stale_seconds` set — denies with reason `"policy_stale"` without
+  calling the proposal function once the snapshot is past the limit
+  (authorized path included, with a `policy_stale` receipt and no
+  permit). The store is in-process, spawns no thread, and fetches
+  nothing; staleness is evaluated at snapshot capture. See
+  `docs/policy-documents.md`.
+
 - Validated, immutable policy documents (`safeagentl.policy`): a named,
   versioned rule set (`policy_id`, positive-integer `version`,
   `schema_version` 1) with stable, unique rule IDs, strict schema

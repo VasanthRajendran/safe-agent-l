@@ -197,7 +197,7 @@ calls immediately before execution. See the
 | Concern | Module | Key classes |
 |---|---|---|
 | Constraint enforcement | `safeagentl.constraints` | `Constraint`, `ConstraintEngine` |
-| Policy documents | `safeagentl.policy` | `PolicyDocument`, `PolicyRule` |
+| Policy documents | `safeagentl.policy` | `PolicyDocument`, `PolicyRule`, `PolicyStore` |
 | Auditable decision traces | `safeagentl.explainability` | `DecisionTrace`, `DecisionLogger` |
 | Defense-in-depth safety | `safeagentl.safety` | `AnomalyDetector`, `CircuitBreaker`, `SafetyStack` |
 | Fail-closed resilience | `safeagentl.network` | `PriorityRouter`, `TimeoutToSafeDefault`, `PartitionTolerantCache` |

@@ -15,11 +15,13 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from .authorization import Authority, Credential, ExecutionResult
+    from .policy import PolicySnapshot
     from .receipts import Receipt
 
 from .constraints import ConstraintEngine, EnforcementResult
 from .explainability import DecisionLogger, DecisionTrace
 from .network import PartitionTolerantCache, TimeoutToSafeDefault
+from .policy import PolicyStore
 from .safety import SafetyCheckResult, SafetyStack
 
 
@@ -73,18 +75,55 @@ class SafeAgent:
         policy_cache: Optional[PartitionTolerantCache] = None,
         timeout_guard: Optional[TimeoutToSafeDefault] = None,
         authorization: Optional["Authority"] = None,
+        policy_store: Optional[PolicyStore] = None,
     ) -> None:
+        if policy_store is not None and constraint_engine is not None:
+            raise ValueError(
+                "pass either constraint_engine or policy_store, not both: "
+                "exactly one source may govern a decision"
+            )
+        if policy_store is not None and policy_cache is not None:
+            raise ValueError(
+                "pass either policy_cache or policy_store, not both: "
+                "policy_store enforces its snapshot and stale limit, "
+                "policy_cache is caller-managed and not enforced"
+            )
+        if policy_store is not None and not isinstance(policy_store, PolicyStore):
+            raise TypeError(f"policy_store must be a PolicyStore, got {type(policy_store).__name__}")
         self.agent_id = agent_id
+        self.policy_store = policy_store
         # NB: deliberately `is not None` rather than `x or Default()` — both
         # ConstraintEngine and DecisionLogger define __len__, so an empty
         # (but valid) instance passed in would be falsy and silently
         # replaced by `or`.
-        self.constraint_engine = constraint_engine if constraint_engine is not None else ConstraintEngine()
+        self._constraint_engine = constraint_engine if constraint_engine is not None else ConstraintEngine()
         self.logger = logger if logger is not None else DecisionLogger()
         self.safety_stack = safety_stack if safety_stack is not None else SafetyStack()
         self.policy_cache = policy_cache
         self.timeout_guard = timeout_guard
         self.authorization = authorization
+
+    @property
+    def constraint_engine(self) -> ConstraintEngine:
+        """The engine that would govern a decision captured right now.
+
+        With a ``policy_store`` this is the active snapshot's engine and
+        changes when a refresh swaps policy; a decision in flight keeps
+        the snapshot it captured at its start. Without a store it is the
+        fixed engine passed at construction (or assigned later).
+        """
+        if self.policy_store is not None:
+            return self.policy_store.snapshot().engine
+        return self._constraint_engine
+
+    @constraint_engine.setter
+    def constraint_engine(self, engine: ConstraintEngine) -> None:
+        if self.policy_store is not None:
+            raise ValueError(
+                "constraint_engine is governed by policy_store; refresh the "
+                "store instead of assigning an engine"
+            )
+        self._constraint_engine = engine
 
     def decide(
         self,
@@ -103,6 +142,15 @@ class SafeAgent:
         instead of returning a decision: an allowed decision is never
         returned without its audit record.
 
+        With a ``policy_store`` configured, exactly one policy snapshot
+        is captured at the start of the decision and governs the whole
+        decision, even if a refresh lands while ``propose_fn`` runs.
+        If that snapshot is past the store's stale limit, the decision
+        is denied with reason ``"policy_stale"`` and ``propose_fn`` is
+        not called: last-known-good policy governs through refresh
+        failures only inside the stale limit. Traces record the
+        snapshot's identity, generation, age, and staleness.
+
         With an ``authorization`` authority configured, ``credential`` and
         ``grant_id`` are required, the proposed action must be
         ``{"operation": name, "params": {...}}``, and an allowed decision
@@ -117,9 +165,26 @@ class SafeAgent:
                 raise AuthorizationConfigurationError(
                     "credential/grant_id supplied but no authorization authority is configured"
                 )
-        else:
-            return self._decide_authorized(input_state, propose_fn, credential, grant_id)
+        # One snapshot per decision, captured before anything else can
+        # observe or change policy.
+        snapshot = self.policy_store.snapshot() if self.policy_store is not None else None
+        if self.authorization is not None:
+            return self._decide_authorized(input_state, propose_fn, credential, grant_id, snapshot)
         reasoning: List[str] = []
+        if snapshot is not None:
+            reasoning.append(_snapshot_reasoning(snapshot))
+            if snapshot.stale:
+                trace = self._log(
+                    copy.deepcopy(input_state),
+                    [],
+                    {},
+                    reasoning,
+                    allowed=False,
+                    reason="policy_stale",
+                    original_action={},
+                    snapshot=snapshot,
+                )
+                return Decision(allowed=False, action={}, trace=trace, reason="policy_stale")
         # Snapshot the input before the proposal step: the proposal function
         # receives its own copy, so it cannot mutate what gets traced.
         input_snapshot = copy.deepcopy(input_state)
@@ -145,6 +210,7 @@ class SafeAgent:
                         allowed=False,
                         reason="timeout_to_safe_default",
                         original_action={},
+                        snapshot=snapshot,
                     )
                     return Decision(allowed=False, action={}, trace=trace, reason="timeout_to_safe_default")
             else:
@@ -152,18 +218,21 @@ class SafeAgent:
         except Exception as exc:  # a failing proposal is a traced denial, never a crash or an allow
             reasoning.append(f"proposal failed: {type(exc).__name__}: {exc}")
             trace = self._log(
-                input_snapshot, [], {}, reasoning, allowed=False, reason="proposal_failed", original_action={}
+                input_snapshot, [], {}, reasoning, allowed=False, reason="proposal_failed",
+                original_action={}, snapshot=snapshot
             )
             return Decision(allowed=False, action={}, trace=trace, reason="proposal_failed")
 
         if not isinstance(proposed, Mapping):
             reasoning.append(f"proposal returned a non-mapping result: {type(proposed).__name__}")
             trace = self._log(
-                input_snapshot, [], {}, reasoning, allowed=False, reason="invalid_proposal", original_action={}
+                input_snapshot, [], {}, reasoning, allowed=False, reason="invalid_proposal",
+                original_action={}, snapshot=snapshot
             )
             return Decision(allowed=False, action={}, trace=trace, reason="invalid_proposal")
 
-        enforcement: EnforcementResult = self.constraint_engine.enforce(copy.deepcopy(dict(proposed)))
+        engine = snapshot.engine if snapshot is not None else self._constraint_engine
+        enforcement: EnforcementResult = engine.enforce(copy.deepcopy(dict(proposed)))
         reasoning.extend(enforcement.applied_constraints)
 
         if not enforcement.allowed:
@@ -175,6 +244,7 @@ class SafeAgent:
                 allowed=False,
                 reason="constraint_violation",
                 original_action=enforcement.original_action,
+                snapshot=snapshot,
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="constraint_violation")
 
@@ -189,6 +259,7 @@ class SafeAgent:
                 allowed=False,
                 reason="safety_control_triggered",
                 original_action=enforcement.original_action,
+                snapshot=snapshot,
             )
             return Decision(allowed=False, action=enforcement.action, trace=trace, reason="safety_control_triggered")
 
@@ -200,6 +271,7 @@ class SafeAgent:
             allowed=True,
             reason="",
             original_action=enforcement.original_action,
+            snapshot=snapshot,
         )
         return Decision(allowed=True, action=enforcement.action, trace=trace, reason="")
 
@@ -223,6 +295,7 @@ class SafeAgent:
         propose_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
         credential: Optional["Credential"],
         grant_id: Optional[str],
+        snapshot: Optional["PolicySnapshot"] = None,
     ) -> Decision:
         from .authorization import AuthzReason
 
@@ -233,11 +306,25 @@ class SafeAgent:
         if not precheck.allowed:
             assert precheck.reason is not None
             return self._authz_denial(
-                input_snapshot, precheck.reason, precheck.caller, precheck.grant_chain, None, None
+                input_snapshot, precheck.reason, precheck.caller, precheck.grant_chain, None, None,
+                snapshot=snapshot,
             )
         assert grant_id is not None and precheck.caller is not None
 
         reasoning: List[str] = []
+        if snapshot is not None:
+            reasoning.append(_snapshot_reasoning(snapshot))
+            if snapshot.stale:
+                return self._authz_denial(
+                    input_snapshot,
+                    AuthzReason.POLICY_STALE,
+                    precheck.caller,
+                    precheck.grant_chain,
+                    None,
+                    None,
+                    evidence=reasoning,
+                    snapshot=snapshot,
+                )
         try:
             if self.timeout_guard is not None:
                 proposed, timed_out = self.timeout_guard.run(propose_fn, copy.deepcopy(input_state))
@@ -250,6 +337,7 @@ class SafeAgent:
                         None,
                         None,
                         reason_override="timeout_to_safe_default",
+                        snapshot=snapshot,
                     )
             else:
                 proposed = propose_fn(copy.deepcopy(input_state))
@@ -262,12 +350,14 @@ class SafeAgent:
                 None,
                 None,
                 reason_override=f"proposal_failed:{type(exc).__name__}",
+                snapshot=snapshot,
             )
 
         parsed = _parse_authorized_action(proposed)
         if parsed is None:
             return self._authz_denial(
-                input_snapshot, AuthzReason.INVALID_ACTION, precheck.caller, precheck.grant_chain, None, None
+                input_snapshot, AuthzReason.INVALID_ACTION, precheck.caller, precheck.grant_chain, None, None,
+                snapshot=snapshot,
             )
         operation_name, params = parsed
 
@@ -276,10 +366,12 @@ class SafeAgent:
         reason = authority._check_action(grant_id, operation_name, params)
         if reason is not None:
             return self._authz_denial(
-                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, params
+                input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, params,
+                snapshot=snapshot,
             )
 
-        enforcement = self.constraint_engine.enforce(copy.deepcopy(params))
+        engine = snapshot.engine if snapshot is not None else self._constraint_engine
+        enforcement = engine.enforce(copy.deepcopy(params))
         reasoning.extend(enforcement.applied_constraints)
         if not enforcement.allowed:
             return self._authz_denial(
@@ -291,18 +383,19 @@ class SafeAgent:
                 params,
                 reason_override="constraint_violation",
                 evidence=enforcement.applied_constraints,
+                snapshot=snapshot,
             )
         final_params = enforcement.action
         if not _clip_only_downward(params, final_params):
             return self._authz_denial(
                 input_snapshot, AuthzReason.ACTION_CHANGED, precheck.caller, precheck.grant_chain,
-                operation_name, params,
+                operation_name, params, snapshot=snapshot,
             )
         reason = authority._check_action(grant_id, operation_name, final_params)
         if reason is not None:
             return self._authz_denial(
                 input_snapshot, reason, precheck.caller, precheck.grant_chain, operation_name, final_params,
-                evidence=reasoning, original_params=params,
+                evidence=reasoning, original_params=params, snapshot=snapshot,
             )
 
         safety_result = self.safety_stack.check(copy.deepcopy(final_params))
@@ -316,14 +409,15 @@ class SafeAgent:
                 final_params,
                 reason_override="safety_control_triggered",
                 evidence=reasoning + [f"safety layers denied action: {safety_result.failed_layers}"],
-                original_params=params,
+                original_params=params, snapshot=snapshot,
             )
 
         action = {"operation": operation_name, "params": dict(final_params)}
         original_action = {"operation": operation_name, "params": dict(params)}
         try:
             trace = self._log(
-                input_snapshot, reasoning, action, reasoning, allowed=True, reason="", original_action=original_action
+                input_snapshot, reasoning, action, reasoning, allowed=True, reason="", original_action=original_action,
+                snapshot=snapshot
             )
         except Exception:
             authority.close_on_audit_failure()
@@ -365,6 +459,7 @@ class SafeAgent:
         reason_override: Optional[str] = None,
         evidence: Optional[List[str]] = None,
         original_params: Optional[Dict[str, Any]] = None,
+        snapshot: Optional["PolicySnapshot"] = None,
     ) -> Decision:
         authority = self.authorization
         assert authority is not None
@@ -387,6 +482,7 @@ class SafeAgent:
                     if operation_name is not None and original_params is not None
                     else action
                 ),
+                snapshot=snapshot,
             )
         except Exception:
             authority.close_on_audit_failure()
@@ -419,6 +515,7 @@ class SafeAgent:
         allowed: bool,
         reason: str = "",
         original_action: Optional[Dict[str, Any]] = None,
+        snapshot: Optional["PolicySnapshot"] = None,
     ) -> DecisionTrace:
         trace = DecisionTrace(
             agent_id=self.agent_id,
@@ -429,7 +526,11 @@ class SafeAgent:
             allowed=allowed,
             reason=reason,
             original_action=original_action,
-            policy_identity=self.constraint_engine.policy_identity,
+            policy_identity=snapshot.identity if snapshot is not None else self._constraint_engine.policy_identity,
+            policy_generation=snapshot.generation if snapshot is not None else None,
+            policy_age_seconds=snapshot.age_seconds if snapshot is not None else None,
+            policy_stale=snapshot.stale if snapshot is not None else None,
+            policy_loaded_at=snapshot.loaded_at if snapshot is not None else None,
         )
         return self.logger.log(trace)
 
@@ -443,7 +544,9 @@ class SafeAgent:
         has_constraints = len(self.constraint_engine) > 0
         has_full_logging = self.logger.min_completeness >= 1.0
         has_defense_in_depth = len(self.safety_stack.layers) >= 2
-        has_network_awareness = self.policy_cache is not None and self.timeout_guard is not None
+        has_network_awareness = (
+            self.policy_cache is not None or self.policy_store is not None
+        ) and self.timeout_guard is not None
 
         if not (has_constraints and has_full_logging):
             return ConformanceLevel.NONE
@@ -452,6 +555,19 @@ class SafeAgent:
         if not has_network_awareness:
             return ConformanceLevel.RECOMMENDED
         return ConformanceLevel.EXEMPLARY
+
+
+def _snapshot_reasoning(snapshot: "PolicySnapshot") -> str:
+    # Freshness facts for the trace, without the raw refresh error text:
+    # loader errors can carry paths or upstream detail that does not
+    # belong in every decision record. The store keeps the full error
+    # for operators (PolicyStore.last_refresh_error).
+    limit = "none" if snapshot.max_stale_seconds is None else f"{snapshot.max_stale_seconds:g}s"
+    return (
+        f"policy snapshot {snapshot.identity} generation={snapshot.generation} "
+        f"age={snapshot.age_seconds:.3f}s stale={snapshot.stale} "
+        f"max_stale={limit} refresh_failures={snapshot.consecutive_refresh_failures}"
+    )
 
 
 def _parse_authorized_action(proposed: Any) -> Optional[Tuple[str, Dict[str, Any]]]:

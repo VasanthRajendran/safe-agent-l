@@ -4,7 +4,7 @@ Modules:
 
 * :mod:`safeagentl.constraints`     — constraint enforcement at the governed boundary
 * :mod:`safeagentl.policy`          — validated, immutable policy documents,
-  strict JSON loading
+  strict JSON loading, refreshable policy snapshots
 * :mod:`safeagentl.explainability`  — unsigned decision traces
 * :mod:`safeagentl.safety`          — independent safety layers and circuit breaker
 * :mod:`safeagentl.network`         — timeout-to-deny and last-known-good policy
@@ -47,7 +47,10 @@ from .policy import (
     POLICY_SCHEMA_VERSION,
     PolicyDocument,
     PolicyLoadError,
+    PolicyRefreshResult,
     PolicyRule,
+    PolicySnapshot,
+    PolicyStore,
     PolicyValidationError,
 )
 from .receipts import (
@@ -78,6 +81,9 @@ __all__ = [
     "PolicyRule",
     "PolicyValidationError",
     "PolicyLoadError",
+    "PolicyStore",
+    "PolicySnapshot",
+    "PolicyRefreshResult",
     "DecisionLogger",
     "DecisionTrace",
     "TraceIncompleteError",
