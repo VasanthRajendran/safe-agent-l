@@ -20,6 +20,22 @@ which will always be listed here).
 
 ### Added
 
+- Nested field paths and length constraints (roadmap item 8):
+  `Constraint(..., path=("address", "city"))` and the optional `path`
+  list on a policy rule restrict `action[field]` at explicit mapping
+  keys below it. Segments are literal keys (never dot-parsed; no list
+  indices, wildcards, or expressions; at most 16 segments), and
+  resolution fails closed: a missing key follows `required`, but a
+  non-mapping value where the path expects a mapping always rejects.
+  New operators `len_gte` / `len_lte` bound the length of a
+  str/bytes/list/tuple value with a non-negative integer bound; any
+  other value type (including a mapping) is unmeasurable and rejects.
+  `len_lte` may clip by truncation; `len_gte` never clips. Policy
+  validation groups rules by field plus path and rejects inverted
+  length bounds and `eq`/`in` values no length rule accepts; `path` is
+  omitted from the canonical form when empty, so existing documents
+  keep their exact digest. No regex operator. See
+  `docs/policy-documents.md`.
 - Refreshable policy snapshots (`PolicyStore`, `PolicySnapshot`,
   `PolicyRefreshResult`): a store holds one validated policy document
   and swaps it atomically on a successful caller-driven refresh

@@ -40,9 +40,13 @@ Constraint(field="tool",  op="in",  bound=["search", "email"], reason="tool allo
 Constraint(field="tool",  op="in",  bound={"lookup_customer", "create_ticket"}, required=True)
 ```
 
-Operators: `gte`, `lte`, `gt`, `lt`, `eq`, `in`, `not_in`. Enforcement
+Operators: `gte`, `lte`, `gt`, `lt`, `eq`, `in`, `not_in`, and
+`len_gte`/`len_lte` (length of a string or list value). A constraint may
+name explicit mapping keys below its field with `path=("address",
+"city")` to restrict a nested value; segments are literal keys and
+resolution fails closed through non-mapping values. Enforcement
 modes: `REJECT` (deny the action) and `CLIP` (coerce to the bound; only
-valid for `gte` and `lte`). The timeout guard wraps the proposal step
+valid for `gte`, `lte`, and `len_lte` by truncation). The timeout guard wraps the proposal step
 only, not constraint or safety checks. Set `required=True` when a missing field
 must reject the action instead of being silently ignored. `ConstraintEngine.verify_configuration()`
 catches contradictory bounds (e.g. min > max) before deployment.

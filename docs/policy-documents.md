@@ -45,17 +45,37 @@ Each rule:
 |---|---|---|
 | `rule_id` | string | Stable handle for the rule, unique within the document |
 | `field` | string | Literal top-level action key the rule restricts |
-| `op` | string | `gte`, `lte`, `gt`, `lt`, `eq`, `in`, or `not_in` |
+| `path` | list of strings, optional | Explicit mapping keys below `field` for nested actions (below) |
+| `op` | string | `gte`, `lte`, `gt`, `lt`, `eq`, `in`, `not_in`, `len_gte`, or `len_lte` |
 | `bound` | JSON value | The bound; shape depends on `op` (below) |
-| `mode` | `"reject"` (default) or `"clip"` | How a violation is handled; `clip` only for `gte`/`lte` |
+| `mode` | `"reject"` (default) or `"clip"` | How a violation is handled; `clip` only for `gte`/`lte`/`len_lte` |
 | `reason` | string, optional | Why the rule exists; carried into violation messages |
 | `required` | bool, optional | Reject actions missing the field entirely |
+
+Nested paths: `"field": "customer", "path": ["address", "city"]` restricts
+`action["customer"]["address"]["city"]`. Segments are explicit, literal
+mapping keys — a segment containing a dot is one key, not two — and there
+is no list-index, wildcard, or expression syntax. Resolution fails
+closed: a missing key along the path follows `required`, but a
+non-mapping value where the path expects a mapping always rejects,
+required or not, because compliance cannot be established through it.
+`path` is omitted from the canonical form when empty, so documents
+written before nested paths existed keep their exact digest.
+
+Length operators: `len_gte` / `len_lte` bound the length of a string or
+list value (in code, also `bytes`/`tuple`). Any other value type —
+including a mapping, whose key count is not a length this library will
+vouch for — is unmeasurable and rejects. `len_lte` may `clip` by
+truncation; `len_gte` never clips, because padding a value up to a
+minimum length would invent content the agent never proposed. There is
+no regex operator.
 
 Bound shapes: ordering operators (`gte`/`lte`/`gt`/`lt`) take a finite
 number or a non-empty string; membership operators (`in`/`not_in`) take a
 non-empty list without duplicates (a string bound is rejected, because it
-would silently become a substring check); `eq` takes any JSON value,
-including `null`. Bounds must be JSON values — no sets, custom objects, or
+would silently become a substring check); length operators
+(`len_gte`/`len_lte`) take a non-negative integer; `eq` takes any JSON
+value, including `null`. Bounds must be JSON values — no sets, custom objects, or
 NaN/Infinity — because a document must render canonically byte-for-byte.
 
 ## Validation
@@ -72,9 +92,11 @@ NaN/Infinity — because a document must render canonically byte-for-byte.
 - duplicate rule IDs;
 - invalid operator/mode combinations, including strict operators with
   `clip`;
-- provably contradictory rules on a field: inverted or strict-touching
-  ordering bounds, mixed numeric/string ordering bounds, conflicting
-  `eq` values, and `eq`/`in`/`not_in` combinations no value can satisfy.
+- provably contradictory rules on a field (rules are grouped by `field`
+  plus `path`): inverted or strict-touching ordering bounds, mixed
+  numeric/string ordering bounds, conflicting `eq` values,
+  `eq`/`in`/`not_in` combinations no value can satisfy, inverted length
+  bounds, and `eq`/`in` values no length rule on the same field accepts.
 
 Validation is a configuration check, not a satisfiability solver; anything
 it cannot prove empty is left to enforcement, which fails closed per
@@ -213,8 +235,10 @@ Semantics:
 - JSON is the only serialized form loaded. YAML policy loading is not
   included; convert YAML to JSON with a trusted tool first if needed, and
   review the JSON that actually gets loaded.
-- In schema 1, `field` is a literal top-level action key. Nested field
-  paths are not interpreted.
+- Nested paths traverse mappings only: no list indices, wildcards, or
+  expressions, and a path is at most 16 segments below `field`. Rules on
+  different paths are enforced as separate groups in registration order;
+  there are no cross-field rules.
 - `version` ordering is the author's convention. `PolicyStore` compares
   versions only to reject rollbacks and same-version replacements; it
   cannot tell whether a newer version is *correct*, and the digest is

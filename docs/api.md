@@ -54,14 +54,19 @@ layer (see [authorization.md](authorization.md)).
 
 ## `safeagentl.constraints`
 
-### `Constraint(field, op, bound, mode=EnforcementMode.REJECT, reason="", required=False)`
+### `Constraint(field, op, bound, mode=EnforcementMode.REJECT, reason="", required=False, path=())`
 
 One machine-readable rule on one action field. Operators: `gte`, `lte`,
-`gt`, `lt`, `eq`, `in`, `not_in`. `EnforcementMode.CLIP` is only valid for
-`gte` and `lte` (the operators with a well-defined nearest bound); anything else raises
-`InvalidConstraintError` at construction. When `required=True`, the
-constraint rejects the action if the field is absent entirely; otherwise,
-missing fields are ignored for backward compatibility.
+`gt`, `lt`, `eq`, `in`, `not_in`, `len_gte`, `len_lte` (length of a
+str/bytes/list/tuple value; bound is a non-negative int).
+`EnforcementMode.CLIP` is only valid for `gte`, `lte`, and `len_lte`
+(truncation); anything else raises `InvalidConstraintError` at
+construction. `path` names explicit mapping keys below `field` for
+nested actions (literal keys, no indices or wildcards; a non-mapping
+where the path expects a mapping always rejects). When `required=True`,
+the constraint rejects the action if the field (or a key along `path`) is
+absent entirely; otherwise, missing fields are ignored for backward
+compatibility.
 
 ### `ConstraintEngine(constraints=None)`
 

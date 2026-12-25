@@ -29,8 +29,12 @@ Scope limits, stated plainly:
   document with different content) preserves the last-known-good document
   and records the failure. The store never fetches on its own: the caller
   supplies the loader and decides when to refresh.
-* In schema 1 a rule's ``field`` is a literal top-level action key. Nested
-  field paths are not interpreted.
+* A rule's ``field`` is a literal top-level action key; an optional
+  ``path`` list names explicit mapping keys below it for nested actions
+  (segments are literal keys, never dot-parsed; no list indices or
+  wildcards). Length operators ``len_gte`` / ``len_lte`` bound the length
+  of a string or list value. There is no regex operator and no expression
+  language.
 * Bounds must be JSON values (``None``, bool, int, finite float, str, list,
   or dict with string keys), because a document must survive canonical JSON
   rendering byte-for-byte. In-code constraints with non-JSON bounds (sets,
@@ -51,7 +55,14 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from .constraints import Constraint, ConstraintEngine, EnforcementMode, InvalidConstraintError
+from .constraints import (
+    LENGTH_OPERATORS,
+    Constraint,
+    ConstraintEngine,
+    EnforcementMode,
+    InvalidConstraintError,
+    validate_path,
+)
 
 #: The policy-document schema version this release reads and writes.
 POLICY_SCHEMA_VERSION = 1
@@ -80,11 +91,11 @@ _SUPPORTED_SCHEMA_VERSIONS = (1,)
 # they must not carry whitespace or shell/markup surprises. 128 chars max.
 _ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
-_OPERATORS = frozenset({"gte", "lte", "gt", "lt", "eq", "in", "not_in"})
+_OPERATORS = frozenset({"gte", "lte", "gt", "lt", "eq", "in", "not_in", "len_gte", "len_lte"})
 _ORDERING_OPERATORS = frozenset({"gte", "lte", "gt", "lt"})
 _MEMBERSHIP_OPERATORS = frozenset({"in", "not_in"})
 
-_RULE_KEYS = frozenset({"rule_id", "field", "op", "bound", "mode", "reason", "required"})
+_RULE_KEYS = frozenset({"rule_id", "field", "path", "op", "bound", "mode", "reason", "required"})
 _RULE_REQUIRED_KEYS = ("rule_id", "field", "op", "bound")
 _DOCUMENT_KEYS = frozenset({"policy_id", "version", "schema_version", "rules", "description"})
 _DOCUMENT_REQUIRED_KEYS = ("policy_id", "version", "schema_version", "rules")
@@ -320,6 +331,13 @@ def _validate_bound(op: str, bound: Any, path: str) -> None:
         rendered = [_canonical_json(item) for item in bound]
         if len(set(rendered)) != len(rendered):
             raise _fail(f"operator '{op}' bound contains duplicate entries", path)
+    elif op in LENGTH_OPERATORS:
+        if type(bound) is not int or bound < 0:
+            raise _fail(
+                f"operator '{op}' needs a non-negative integer length bound, "
+                f"got {bound!r}",
+                path,
+            )
     # "eq" accepts any JSON value, including null and containers.
 
 
@@ -342,6 +360,7 @@ class PolicyRule:
     mode: EnforcementMode = EnforcementMode.REJECT
     reason: str = ""
     required: bool = False
+    path: Tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_id(self.rule_id, "rule_id", "rule_id")
@@ -378,6 +397,10 @@ class PolicyRule:
             raise _fail(f"reason must be a string, got {self.reason!r}", "reason")
         if type(self.required) is not bool:
             raise _fail(f"required must be a bool, got {self.required!r}", "required")
+        try:
+            object.__setattr__(self, "path", validate_path(self.path))
+        except InvalidConstraintError as exc:
+            raise _fail(str(exc), "path") from exc
         frozen_bound = _freeze_json(self.bound, "bound")
         _validate_bound(self.op, frozen_bound, "bound")
         object.__setattr__(self, "bound", frozen_bound)
@@ -392,13 +415,19 @@ class PolicyRule:
                 mode=mode,
                 reason=self.reason,
                 required=self.required,
+                path=self.path,
             )
         except InvalidConstraintError as exc:
             raise _fail(str(exc), "op") from exc
 
     def to_dict(self) -> Dict[str, Any]:
-        """The rule as a plain JSON-compatible dict (a fresh deep copy)."""
-        return {
+        """The rule as a plain JSON-compatible dict (a fresh deep copy).
+
+        ``path`` is included only when non-empty, so documents written
+        before nested paths existed keep their exact canonical form and
+        digest.
+        """
+        result: Dict[str, Any] = {
             "rule_id": self.rule_id,
             "field": self.field,
             "op": self.op,
@@ -407,6 +436,9 @@ class PolicyRule:
             "reason": self.reason,
             "required": self.required,
         }
+        if self.path:
+            result["path"] = list(self.path)
+        return result
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PolicyRule":
@@ -432,6 +464,7 @@ class PolicyRule:
                 mode=data.get("mode", EnforcementMode.REJECT),
                 reason=data.get("reason", ""),
                 required=data.get("required", False),
+                path=data.get("path", ()),
             )
         except PolicyValidationError as exc:
             if path and exc.path:
@@ -447,6 +480,7 @@ class PolicyRule:
             mode=self.mode,
             reason=self.reason,
             required=self.required,
+            path=self.path,
         )
 
     def canonical_json(self) -> str:
@@ -475,11 +509,12 @@ def _check_contradictions(rules: Tuple[PolicyRule, ...]) -> None:
     combinations no value can satisfy. Anything it cannot prove empty is
     left to enforcement, which fails closed per decision.
     """
-    by_field: Dict[str, List[PolicyRule]] = {}
+    by_field: Dict[Tuple[str, Tuple[str, ...]], List[PolicyRule]] = {}
     for rule in rules:
-        by_field.setdefault(rule.field, []).append(rule)
+        by_field.setdefault((rule.field, rule.path), []).append(rule)
 
-    for field_name, field_rules in by_field.items():
+    for field_rules in by_field.values():
+        field_name = field_rules[0].to_constraint().location
         ordering = [rule for rule in field_rules if rule.op in _ORDERING_OPERATORS]
         categories = {_bound_category(rule.bound) for rule in ordering}
         if len(categories) > 1:
@@ -558,6 +593,47 @@ def _check_contradictions(rules: Tuple[PolicyRule, ...]) -> None:
                     "values that not_in rules exclude",
                     "rules",
                 )
+
+        length_rules = [rule for rule in field_rules if rule.op in LENGTH_OPERATORS]
+        min_lengths = [rule for rule in length_rules if rule.op == "len_gte"]
+        max_lengths = [rule for rule in length_rules if rule.op == "len_lte"]
+        if min_lengths and max_lengths:
+            lower_len = max(min_lengths, key=lambda rule: rule.bound)
+            upper_len = min(max_lengths, key=lambda rule: rule.bound)
+            if lower_len.bound > upper_len.bound:
+                raise _fail(
+                    f"rules '{lower_len.rule_id}' and '{upper_len.rule_id}' on "
+                    f"field '{field_name}' leave no satisfying length "
+                    f"(minimum {lower_len.bound} exceeds maximum {upper_len.bound})",
+                    "rules",
+                )
+        for eq_rule in eq_rules:
+            for rule in length_rules:
+                # Frozen bounds: str stays str, list becomes tuple; both are
+                # measurable. Anything else can never satisfy a length rule.
+                if not isinstance(eq_rule.bound, (str, tuple)) or not (
+                    rule.to_constraint().is_satisfied(_thaw_json(eq_rule.bound))
+                ):
+                    raise _fail(
+                        f"rule '{eq_rule.rule_id}' fixes field '{field_name}' to "
+                        f"{_thaw_json(eq_rule.bound)!r}, which rule '{rule.rule_id}' "
+                        f"({rule.op} {rule.bound!r}) can never accept",
+                        "rules",
+                    )
+        for in_rule in in_rules:
+            for rule in length_rules:
+                constraint = rule.to_constraint()
+                if not any(
+                    isinstance(item, (str, tuple))
+                    and constraint.is_satisfied(_thaw_json(item))
+                    for item in in_rule.bound
+                ):
+                    raise _fail(
+                        f"rule '{in_rule.rule_id}' on field '{field_name}' allows "
+                        f"only values that rule '{rule.rule_id}' "
+                        f"({rule.op} {rule.bound!r}) excludes",
+                        "rules",
+                    )
 
 
 @dataclass(frozen=True)
@@ -826,6 +902,7 @@ class PolicyDocument:
                         mode=constraint.mode,
                         reason=constraint.reason,
                         required=constraint.required,
+                        path=constraint.path,
                     )
                 )
             except PolicyValidationError as exc:
