@@ -5,9 +5,10 @@ Run with:
 
     python examples/pricing_agent.py
 
-The simulated agent is seeded, so every run prints the same decisions, and
-the audit log is written to a temporary directory rather than the current
-working directory.
+The simulated agent is seeded per run, so every run prints the same
+decisions, and the audit log is written to a temporary directory rather
+than the current working directory. To retain an inspectable audit trail,
+call ``run(Path("decision_audit.jsonl"))`` from Python instead.
 """
 
 from __future__ import annotations
@@ -30,19 +31,24 @@ from safeagentl import (
 
 # Fixed seed so the "misbehaving" policy is reproducible run to run.
 SEED = 7
-_rng = random.Random(SEED)
 
 
-def propose_price(input_state: dict) -> dict:
-    """Generate a candidate price proposal for the pricing agent example.
+def make_propose_price(rng: random.Random):
+    """Return a proposal function drawing from ``rng``.
 
     This acts as a stand-in for an LLM- or RL-driven policy that may
     occasionally violate business rules, which is why the guardrails are
-    applied before the action is accepted.
+    applied before the action is accepted. Each run creates its own RNG
+    seeded with ``SEED``, so repeated runs in one process reproduce the
+    same decisions.
     """
-    base = input_state["reference_price"]
-    noisy_price = base * _rng.uniform(0.6, 1.3)  # a policy that sometimes misbehaves
-    return {"price": round(noisy_price, 2)}
+
+    def propose_price(input_state: dict) -> dict:
+        base = input_state["reference_price"]
+        noisy_price = base * rng.uniform(0.6, 1.3)  # a policy that sometimes misbehaves
+        return {"price": round(noisy_price, 2)}
+
+    return propose_price
 
 
 def fetch_policy_from_source_of_truth() -> dict:
@@ -54,6 +60,7 @@ def main() -> None:
     """Run the end-to-end pricing example with all SAFE-AGENT-L safeguards enabled."""
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp) / "decision_audit.jsonl")
+        print("(temporary audit log removed on exit)")
 
 
 def run(audit_path: Path) -> None:
@@ -101,6 +108,8 @@ def run(audit_path: Path) -> None:
 
     print("Conformance level:", agent.assess_conformance().value)
 
+    propose_price = make_propose_price(random.Random(SEED))
+
     for sku in ["SKU-1", "SKU-2", "SKU-3", "SKU-4", "SKU-5"]:
         decision = agent.decide(
             {"sku": sku, "reference_price": 50.0},
@@ -110,7 +119,7 @@ def run(audit_path: Path) -> None:
         print(f"{sku}: {status} -> {decision.action}")
 
     timeout_guard.shutdown()
-    print(f"\n{len(logger)} decisions logged to {audit_path} (removed on exit)")
+    print(f"\n{len(logger)} decisions logged to {audit_path}")
 
 
 if __name__ == "__main__":
