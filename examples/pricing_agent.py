@@ -4,11 +4,17 @@ SAFE-AGENT-L pillars.
 Run with:
 
     python examples/pricing_agent.py
+
+The simulated agent is seeded, so every run prints the same decisions, and
+the audit log is written to a temporary directory rather than the current
+working directory.
 """
 
 from __future__ import annotations
 
 import random
+import tempfile
+from pathlib import Path
 
 from safeagentl import (
     AnomalyDetector,
@@ -22,6 +28,10 @@ from safeagentl import (
     TimeoutToSafeDefault,
 )
 
+# Fixed seed so the "misbehaving" policy is reproducible run to run.
+SEED = 7
+_rng = random.Random(SEED)
+
 
 def propose_price(input_state: dict) -> dict:
     """Generate a candidate price proposal for the pricing agent example.
@@ -31,7 +41,7 @@ def propose_price(input_state: dict) -> dict:
     applied before the action is accepted.
     """
     base = input_state["reference_price"]
-    noisy_price = base * random.uniform(0.6, 1.3)  # a policy that sometimes misbehaves
+    noisy_price = base * _rng.uniform(0.6, 1.3)  # a policy that sometimes misbehaves
     return {"price": round(noisy_price, 2)}
 
 
@@ -42,6 +52,12 @@ def fetch_policy_from_source_of_truth() -> dict:
 
 def main() -> None:
     """Run the end-to-end pricing example with all SAFE-AGENT-L safeguards enabled."""
+    with tempfile.TemporaryDirectory() as tmp:
+        run(Path(tmp) / "decision_audit.jsonl")
+
+
+def run(audit_path: Path) -> None:
+    """Run the governed pricing loop, writing the audit trail to ``audit_path``."""
     # Pillar 1 — legal compliance by design: the agent cannot output a
     # price below the contractual MAP floor, and prices above the
     # catalog ceiling are clipped rather than rejected outright.
@@ -55,7 +71,7 @@ def main() -> None:
 
     # Pillar 2 — explainability: every decision, allowed or denied, is
     # logged as a complete, reconstructable trace.
-    logger = DecisionLogger(sink_path="decision_audit.jsonl")
+    logger = DecisionLogger(sink_path=str(audit_path))
 
     # Pillar 3 — defense in depth: an anomaly detector and a rule-based
     # layer are independent checks; either can veto the action.
@@ -94,7 +110,7 @@ def main() -> None:
         print(f"{sku}: {status} -> {decision.action}")
 
     timeout_guard.shutdown()
-    print(f"\n{len(logger)} decisions logged to decision_audit.jsonl")
+    print(f"\n{len(logger)} decisions logged to {audit_path} (removed on exit)")
 
 
 if __name__ == "__main__":
