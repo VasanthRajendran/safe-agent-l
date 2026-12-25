@@ -9,6 +9,15 @@ which will always be listed here).
 
 ## [Unreleased]
 
+### Fixed
+
+- Pricing-agent example is now deterministic per run, not only per
+  process: each `run()` seeds its own RNG, so repeated runs in one
+  process print identical decisions (PR #14 follow-up). The example
+  writes its audit log to a temporary directory instead of the current
+  working directory; call `run(Path(...))` to retain an inspectable
+  audit trail.
+
 ### Added
 
 - Refreshable policy snapshots (`PolicyStore`, `PolicySnapshot`,
