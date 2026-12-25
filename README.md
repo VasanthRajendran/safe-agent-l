@@ -33,6 +33,8 @@ The core library is pure Python with **zero runtime dependencies**, is fully
 typed (`py.typed`), and wraps any agent that can express an action as a
 dictionary — it is not itself an LLM agent and does not call any model API.
 
+**Try the exact-action rule in your browser:** the [SAFE-AGENT-L playground](https://safe-agent-l-playground.vercel.app) simulates one rule from the optional authorization layer: an agent action would run only if it exactly matches a prior, unexpired approval. Five scenarios (exact match, changed target, changed operation, extra parameter, expired approval) show the approved and attempted actions side by side, the verdict, and an audit receipt you can paste back to check for tampering. It is a static simulation, not the library: no agent action executes, nothing you enter leaves your browser, and its SHA-256 receipt digest is recomputable by anyone, not authenticated like the library's HMAC receipts.
+
 ## What problem does this solve?
 
 Agents that set prices, issue refunds, call tools, or drive workflows act

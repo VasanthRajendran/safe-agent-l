@@ -40,7 +40,7 @@ It does not guarantee legal or regulatory compliance, and it carries no
 conformance claim against any standard. The package ships with a pytest
 suite covering the controls, the authorization layer, and a self-authored
 attack corpus, plus end-to-end examples around simulated pricing and
-refund agents.
+refund agents. A static browser playground at <https://safe-agent-l-playground.vercel.app> simulates the exact-action approval rule in five scenarios, showing approved versus attempted actions and a recomputable SHA-256 receipt digest (not a signature); it is an illustration only and does not run the library.
 
 # Statement of need
 
