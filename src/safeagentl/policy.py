@@ -17,8 +17,15 @@ Scope limits, stated plainly:
   :meth:`PolicyDocument.from_json_file`). JSON is the canonical serialized
   form. The strict loader rejects duplicate object keys, non-finite
   numbers, unpaired surrogates, and inputs over a size limit, rather than
-  silently accepting what Python's default JSON parser tolerates. YAML
-  loading is not included.
+  silently accepting what Python's default JSON parser tolerates. YAML is
+  an optional alternate syntax for the same document
+  (:meth:`PolicyDocument.from_yaml` /
+  :meth:`PolicyDocument.from_yaml_file`, via the ``[yaml]`` extra; the
+  core stays zero-dependency): safe-loader only, YAML 1.2 core scalar
+  resolution, and anchors, aliases, merge keys, custom tags, duplicate
+  keys, and non-string keys are rejected, so the text a human reviewed is
+  the document that loads. A YAML-loaded document has the same canonical
+  JSON and digest as the equivalent JSON document.
 * The digest is an *identity*, not a signature. Anyone can recompute it, so
   it detects accidental drift and names a policy exactly; it does not prove
   who authored the document. Authenticity needs signing or anchoring the
@@ -75,6 +82,12 @@ POLICY_SCHEMA_VERSION = 1
 #: :meth:`PolicyDocument.from_json_file`.
 DEFAULT_POLICY_JSON_MAX_BYTES = 1_048_576
 
+#: Default size cap for strict YAML policy loading, in bytes (1 MiB), the
+#: same default as JSON: YAML is an alternate syntax for the same reviewed
+#: artifact, not a larger one. Override via ``max_bytes`` on
+#: :meth:`PolicyDocument.from_yaml` / :meth:`PolicyDocument.from_yaml_file`.
+DEFAULT_POLICY_YAML_MAX_BYTES = 1_048_576
+
 # Strict-loader structural caps, applied on top of the byte limit. A real
 # policy nests a handful of levels (document -> rules -> bound containers);
 # 200 is far above legitimate use and far below the interpreter recursion
@@ -82,8 +95,9 @@ DEFAULT_POLICY_JSON_MAX_BYTES = 1_048_576
 # RecursionError. The integer-digit cap mirrors CPython's own default
 # int<->str conversion limit (4300 digits) on every supported Python, so a
 # document accepted on one version is accepted on all of them.
-_MAX_JSON_DEPTH = 200
+_MAX_POLICY_DEPTH = 200
 _MAX_INTEGER_DIGITS = 4300
+_MAX_INTEGER_VALUE = 10**_MAX_INTEGER_DIGITS
 
 _SUPPORTED_SCHEMA_VERSIONS = (1,)
 
@@ -119,16 +133,19 @@ def _fail(message: str, path: str) -> PolicyValidationError:
 
 
 class PolicyLoadError(ValueError):
-    """Raised when JSON text or a JSON file cannot be loaded strictly.
+    """Raised when JSON or YAML policy text cannot be loaded strictly.
 
     This covers failures *before* schema validation: input over the size
-    limit, non-UTF-8 bytes, a byte-order mark, JSON syntax errors,
-    duplicate object keys, non-finite numbers (``NaN``/``Infinity`` or a
-    literal that overflows to infinity), unpaired surrogates, and nesting
-    past the structural cap. A document that parses as strict JSON but
+    limit, non-UTF-8 bytes, a byte-order mark, syntax errors, duplicate
+    object keys, non-finite numbers (``NaN``/``Infinity`` or a literal
+    that overflows to infinity), unpaired surrogates, and nesting past
+    the structural cap; for YAML also anchors, aliases, merge keys,
+    custom or non-JSON tags, non-string mapping keys, and multiple
+    documents in one stream. A document that parses strictly but
     violates the policy schema raises :class:`PolicyValidationError`
     instead. File-system failures (missing file, permissions) propagate
-    as the usual :class:`OSError`.
+    as the usual :class:`OSError`, and YAML loading without PyYAML
+    installed raises :class:`ImportError` naming the ``[yaml]`` extra.
     """
 
 
@@ -182,24 +199,30 @@ def _parse_bounded_int(text: str) -> int:
     return int(text)
 
 
-def _check_loaded_structure(value: Any) -> None:
-    """Reject unpaired surrogates and excessive nesting in parsed JSON.
+def _check_loaded_structure(value: Any, format_name: str = "JSON") -> None:
+    """Reject non-JSON values, unpaired surrogates, and excessive nesting.
 
     ``"\\ud800"`` parses to a lone-surrogate string that is not valid
     Unicode text: it cannot be encoded as UTF-8, so it could never appear
     in the canonical rendering the digest is taken over. Reject it at load
     time with an explicit error instead of failing later inside digest
-    computation. Iterative, so the check itself cannot overflow the stack
-    on the deeply nested input it exists to reject.
+    computation. The type, finiteness, and integer-size checks are
+    unreachable from strict JSON (its parser hooks reject those first);
+    they are the YAML loader's guarantee that what it hands to schema
+    validation is exactly a JSON value. Iterative, so the check itself
+    cannot overflow the stack on the deeply nested input it exists to
+    reject.
     """
     stack: List[Tuple[Any, int]] = [(value, 0)]
     while stack:
         node, depth = stack.pop()
-        if depth > _MAX_JSON_DEPTH:
+        if depth > _MAX_POLICY_DEPTH:
             raise PolicyLoadError(
-                f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy document "
+                f"{format_name} nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy document "
                 "nests only a handful of levels (document, rules, bound values)"
             )
+        if node is None or isinstance(node, bool):
+            continue
         if isinstance(node, str):
             for char in node:
                 if "\ud800" <= char <= "\udfff":
@@ -208,13 +231,35 @@ def _check_loaded_structure(value: Any) -> None:
                         "lone \\ud800 escape), which is not valid Unicode text "
                         "and cannot be rendered in canonical JSON"
                     )
+        elif type(node) is int:
+            if abs(node) >= _MAX_INTEGER_VALUE:
+                raise PolicyLoadError(
+                    f"integer with more than {_MAX_INTEGER_DIGITS} digits exceeds the "
+                    f"{_MAX_INTEGER_DIGITS}-digit limit for policy documents"
+                )
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise PolicyLoadError(
+                    f"non-finite number {node!r} cannot appear in a policy document; "
+                    "it could not be rendered in canonical JSON"
+                )
         elif isinstance(node, dict):
             for key, item in node.items():
+                if not isinstance(key, str):
+                    raise PolicyLoadError(
+                        f"mapping keys must be strings, got {key!r}; a policy "
+                        "document is a JSON value, whose object keys are strings"
+                    )
                 stack.append((key, depth + 1))
                 stack.append((item, depth + 1))
         elif isinstance(node, list):
             for item in node:
                 stack.append((item, depth + 1))
+        else:
+            raise PolicyLoadError(
+                f"value of type {type(node).__name__} is not a JSON value and "
+                "cannot appear in a policy document"
+            )
 
 
 def _load_strict_json(text: str) -> Any:
@@ -234,10 +279,333 @@ def _load_strict_json(text: str) -> Any:
         ) from exc
     except RecursionError:
         raise PolicyLoadError(
-            f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy document "
+            f"JSON nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy document "
             "nests only a handful of levels (document, rules, bound values)"
         ) from None
     _check_loaded_structure(parsed)
+    return parsed
+
+
+def _decode_policy_text(
+    data: Union[str, bytes, bytearray], format_name: str, max_bytes: int
+) -> str:
+    """Shared strict input handling for the JSON and YAML loaders.
+
+    Size limit first (UTF-8 byte count for ``str`` input), UTF-8 only
+    (UTF-16/32 and a byte-order mark rejected, never auto-detected), so
+    both serialized forms accept exactly the same envelope.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        if len(data) > max_bytes:
+            raise PolicyLoadError(
+                f"policy {format_name} is {len(data)} bytes, over the {max_bytes}-byte "
+                "limit; pass max_bytes explicitly for a larger document"
+            )
+        try:
+            text = bytes(data).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PolicyLoadError(
+                f"policy {format_name} is not valid UTF-8 ({exc}); UTF-16/UTF-32 "
+                "input is not accepted, re-encode the document as UTF-8"
+            ) from exc
+    elif isinstance(data, str):
+        try:
+            encoded = data.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PolicyLoadError(
+                f"policy {format_name} text is not encodable as UTF-8 ({exc}); "
+                "it likely contains unpaired surrogates"
+            ) from exc
+        if len(encoded) > max_bytes:
+            raise PolicyLoadError(
+                f"policy {format_name} is {len(encoded)} bytes when encoded as "
+                f"UTF-8, over the {max_bytes}-byte limit; pass max_bytes "
+                "explicitly for a larger document"
+            )
+        text = data
+    else:
+        raise TypeError(
+            f"from_{format_name.lower()} expects str or bytes, got {type(data).__name__}; "
+            "use from_dict for an already-parsed mapping"
+        )
+    if text.startswith("\ufeff"):
+        raise PolicyLoadError(
+            f"policy {format_name} starts with a byte-order mark; save the document "
+            "as UTF-8 without a BOM"
+        )
+    return text
+
+
+def _read_policy_file(
+    path: Union[str, "os.PathLike[str]"], format_name: str, max_bytes: int
+) -> bytes:
+    """Read at most ``max_bytes + 1`` bytes, so an oversized file is
+    rejected by size without being loaded into memory whole."""
+    with open(path, "rb") as handle:
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise PolicyLoadError(
+            f"policy {format_name} file {os.fspath(path)!r} is over the "
+            f"{max_bytes}-byte limit; pass max_bytes explicitly for a "
+            "larger document"
+        )
+    return raw
+
+
+# YAML scalar resolution follows the YAML 1.2 core schema, not PyYAML's
+# YAML 1.1 defaults. Under 1.1, ``yes``/``on`` load as booleans, ``0123``
+# as octal 83, ``1:30`` as the integer 90, ``1_000`` as 1000, and a bare
+# date as a ``datetime.date``: silent reinterpretations of text a human
+# reviewed as something else. Under the core schema those are plain
+# strings (or, for ``0123``, the decimal 123), ``true``/``false`` are the
+# only booleans, and the only numbers are decimal/``0o``/``0x`` integers
+# and ordinary floats. ``.inf``/``.nan`` still resolve as floats so the
+# structure check can reject them as non-finite, exactly as JSON rejects
+# ``Infinity``/``NaN``, instead of quietly becoming strings.
+_YAML_BOOL_PATTERN = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+_YAML_INT_PATTERN = re.compile(r"^(?:[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)$")
+_YAML_FLOAT_PATTERN = re.compile(
+    r"^(?:[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*)(?:[eE][-+]?[0-9]+)?"
+    r"|[-+]?[0-9]+[eE][-+]?[0-9]+"
+    r"|[-+]?\.(?:inf|Inf|INF)"
+    r"|\.(?:nan|NaN|NAN))$"
+)
+_YAML_TAG_PREFIX = "tag:yaml.org,2002:"
+_YAML_ALLOWED_TAGS = frozenset(
+    _YAML_TAG_PREFIX + name for name in ("str", "int", "float", "bool", "null", "seq", "map")
+)
+
+_yaml_loader_class: Any = None
+
+
+def _strict_yaml_loader_class(yaml_module: Any) -> Any:
+    """Build (once) the strict ``yaml.SafeLoader`` subclass.
+
+    Safe-loader only: no Python-object construction ever. On top of that,
+    anchors and aliases are rejected while composing (an alias would let
+    the loaded document contain values the reviewed text never spells
+    out, and nested aliases are the classic expansion attack), mapping
+    keys must be strings with no duplicates, and scalar resolution and
+    construction follow the YAML 1.2 core schema above, including for
+    explicitly tagged scalars (``!!bool yes`` is rejected, not True).
+    """
+    global _yaml_loader_class
+    if _yaml_loader_class is not None:
+        return _yaml_loader_class
+
+    class _StrictYamlLoader(yaml_module.SafeLoader):
+        pass
+
+    # Copy-on-write in PyYAML's add_* classmethods keeps SafeLoader's own
+    # tables untouched; the removal pass needs an explicit copy first.
+    resolvers = {
+        char: [
+            (tag, regexp)
+            for tag, regexp in entries
+            if tag
+            not in (
+                _YAML_TAG_PREFIX + "bool",
+                _YAML_TAG_PREFIX + "int",
+                _YAML_TAG_PREFIX + "float",
+                _YAML_TAG_PREFIX + "timestamp",
+            )
+        ]
+        for char, entries in yaml_module.SafeLoader.yaml_implicit_resolvers.items()
+    }
+    _StrictYamlLoader.yaml_implicit_resolvers = resolvers
+    _StrictYamlLoader.add_implicit_resolver(
+        _YAML_TAG_PREFIX + "bool", _YAML_BOOL_PATTERN, list("tTfF")
+    )
+    _StrictYamlLoader.add_implicit_resolver(
+        _YAML_TAG_PREFIX + "int", _YAML_INT_PATTERN, list("-+0123456789")
+    )
+    _StrictYamlLoader.add_implicit_resolver(
+        _YAML_TAG_PREFIX + "float", _YAML_FLOAT_PATTERN, list("-+0123456789.")
+    )
+
+    def compose_node(self: Any, parent: Any, index: Any) -> Any:
+        event = self.peek_event()
+        if isinstance(event, yaml_module.events.AliasEvent):
+            raise PolicyLoadError(
+                "YAML aliases are not accepted in a policy document; write "
+                "each value out in full so the reviewed text is the loaded "
+                "document"
+            )
+        if getattr(event, "anchor", None) is not None:
+            raise PolicyLoadError(
+                "YAML anchors are not accepted in a policy document; write "
+                "each value out in full so the reviewed text is the loaded "
+                "document"
+            )
+        return yaml_module.SafeLoader.compose_node(self, parent, index)
+
+    def construct_mapping(self: Any, node: Any, deep: bool = False) -> Dict[str, Any]:
+        mapping: Dict[str, Any] = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=True)
+            if not isinstance(key, str):
+                raise PolicyLoadError(
+                    f"YAML mapping keys must be strings, got {key!r}; a policy "
+                    "document is a JSON value, whose object keys are strings "
+                    "(quote the key if a string was meant)"
+                )
+            if key in mapping:
+                raise PolicyLoadError(
+                    f"duplicate mapping key {key!r}: strict YAML policy loading "
+                    "rejects ambiguous documents instead of keeping the last value"
+                )
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+    def construct_yaml_bool(loader: Any, node: Any) -> bool:
+        if not _YAML_BOOL_PATTERN.match(node.value):
+            raise PolicyLoadError(
+                f"invalid YAML boolean {node.value!r}: only true/false are "
+                "booleans in a policy document (quote it if a string was meant)"
+            )
+        return node.value in ("true", "True", "TRUE")
+
+    def construct_yaml_int(loader: Any, node: Any) -> int:
+        value = node.value
+        if not _YAML_INT_PATTERN.match(value):
+            raise PolicyLoadError(
+                f"invalid YAML integer {value!r}: write a decimal, 0o, or 0x "
+                "integer (no underscores, sexagesimal, or leading-zero octal)"
+            )
+        try:
+            if value.startswith("0x"):
+                return int(value, 16)
+            if value.startswith("0o"):
+                return int(value, 8)
+            return int(value)
+        except ValueError:
+            raise PolicyLoadError(
+                f"integer literal exceeds the {_MAX_INTEGER_DIGITS}-digit "
+                "limit for policy documents"
+            ) from None
+
+    def construct_yaml_float(loader: Any, node: Any) -> float:
+        value = node.value
+        if not _YAML_FLOAT_PATTERN.match(value):
+            raise PolicyLoadError(
+                f"invalid YAML float {value!r}: write an ordinary decimal float"
+            )
+        lowered = value.lower()
+        if lowered in (".inf", "+.inf"):
+            return math.inf
+        if lowered == "-.inf":
+            return -math.inf
+        if lowered == ".nan":
+            return math.nan
+        return float(value)
+
+    _StrictYamlLoader.compose_node = compose_node
+    _StrictYamlLoader.construct_mapping = construct_mapping
+    _StrictYamlLoader.add_constructor(_YAML_TAG_PREFIX + "bool", construct_yaml_bool)
+    _StrictYamlLoader.add_constructor(_YAML_TAG_PREFIX + "int", construct_yaml_int)
+    _StrictYamlLoader.add_constructor(_YAML_TAG_PREFIX + "float", construct_yaml_float)
+    _yaml_loader_class = _StrictYamlLoader
+    return _StrictYamlLoader
+
+
+def _check_yaml_node_tree(yaml_module: Any, root: Any) -> None:
+    """Reject non-JSON tags, merge keys, and excessive nesting pre-construction.
+
+    Only plain scalars, sequences, and mappings may appear. Custom tags
+    (``!foo``), Python tags, and YAML's own non-JSON types (``!!set``,
+    ``!!binary``, ``!!timestamp``, ``!!omap``) are load errors, as is the
+    merge key ``<<`` (merging would put values in the loaded document
+    that the reviewed text does not spell out at that spot). Iterative,
+    with a visited set, so the check cannot overflow the stack or loop
+    on the input it exists to reject.
+    """
+    stack: List[Tuple[Any, int]] = [(root, 0)]
+    seen: set = set()
+    while stack:
+        node, depth = stack.pop()
+        if id(node) in seen:
+            raise PolicyLoadError(
+                "YAML aliases are not accepted in a policy document; write "
+                "each value out in full so the reviewed text is the loaded "
+                "document"
+            )
+        seen.add(id(node))
+        if depth > _MAX_POLICY_DEPTH:
+            raise PolicyLoadError(
+                f"YAML nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy document "
+                "nests only a handful of levels (document, rules, bound values)"
+            )
+        if node.tag == _YAML_TAG_PREFIX + "merge":
+            raise PolicyLoadError(
+                "YAML merge keys (<<) are not accepted in a policy document; "
+                "write each mapping out in full so the reviewed text is the "
+                "loaded document (quote '<<' if a literal key was meant)"
+            )
+        if node.tag not in _YAML_ALLOWED_TAGS:
+            raise PolicyLoadError(
+                f"YAML tag {node.tag!r} is not accepted in a policy document; "
+                "only plain scalars, sequences, and mappings load (no custom, "
+                "Python, set, binary, or timestamp tags)"
+            )
+        if isinstance(node, yaml_module.nodes.MappingNode):
+            for key_node, value_node in node.value:
+                stack.append((key_node, depth + 1))
+                stack.append((value_node, depth + 1))
+        elif isinstance(node, yaml_module.nodes.SequenceNode):
+            for item_node in node.value:
+                stack.append((item_node, depth + 1))
+
+
+def _yaml_error_message(exc: Any) -> str:
+    problem = getattr(exc, "problem", None)
+    mark = getattr(exc, "problem_mark", None)
+    if problem and mark is not None:
+        return f"invalid YAML at line {mark.line + 1} column {mark.column + 1}: {problem}"
+    if problem:
+        return f"invalid YAML: {problem}"
+    return f"invalid YAML: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"
+
+
+def _load_strict_yaml(text: str) -> Any:
+    try:
+        import yaml
+    except ImportError:
+        raise ImportError(
+            "YAML policy loading requires PyYAML, which is not installed; "
+            "install it with: pip install 'safe-agent-l[yaml]' "
+            "(the core package stays zero-dependency; JSON loading needs "
+            "no extra)"
+        ) from None
+    loader = _strict_yaml_loader_class(yaml)(text)
+    try:
+        try:
+            node = loader.get_single_node()
+        except PolicyLoadError:
+            raise
+        except yaml.YAMLError as exc:
+            raise PolicyLoadError(_yaml_error_message(exc)) from exc
+        except RecursionError:
+            raise PolicyLoadError(
+                f"YAML nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy document "
+                "nests only a handful of levels (document, rules, bound values)"
+            ) from None
+        if node is None:
+            return None  # empty stream: schema validation rejects it, as JSON null
+        _check_yaml_node_tree(yaml, node)
+        try:
+            parsed = loader.construct_document(node)
+        except PolicyLoadError:
+            raise
+        except yaml.YAMLError as exc:
+            raise PolicyLoadError(_yaml_error_message(exc)) from exc
+        except RecursionError:
+            raise PolicyLoadError(
+                f"YAML nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy document "
+                "nests only a handful of levels (document, rules, bound values)"
+            ) from None
+    finally:
+        loader.dispose()
+    _check_loaded_structure(parsed, "YAML")
     return parsed
 
 
@@ -787,50 +1155,13 @@ class PolicyDocument:
         ``PolicyDocument.from_json(doc.canonical_json()) == doc``.
         """
         _validate_max_bytes(max_bytes)
-        if isinstance(data, (bytes, bytearray)):
-            if len(data) > max_bytes:
-                raise PolicyLoadError(
-                    f"policy JSON is {len(data)} bytes, over the {max_bytes}-byte "
-                    "limit; pass max_bytes explicitly for a larger document"
-                )
-            try:
-                text = bytes(data).decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise PolicyLoadError(
-                    f"policy JSON is not valid UTF-8 ({exc}); UTF-16/UTF-32 "
-                    "input is not accepted, re-encode the document as UTF-8"
-                ) from exc
-        elif isinstance(data, str):
-            try:
-                encoded = data.encode("utf-8")
-            except UnicodeEncodeError as exc:
-                raise PolicyLoadError(
-                    f"policy JSON text is not encodable as UTF-8 ({exc}); "
-                    "it likely contains unpaired surrogates"
-                ) from exc
-            if len(encoded) > max_bytes:
-                raise PolicyLoadError(
-                    f"policy JSON is {len(encoded)} bytes when encoded as "
-                    f"UTF-8, over the {max_bytes}-byte limit; pass max_bytes "
-                    "explicitly for a larger document"
-                )
-            text = data
-        else:
-            raise TypeError(
-                f"from_json expects str or bytes, got {type(data).__name__}; "
-                "use from_dict for an already-parsed mapping"
-            )
-        if text.startswith("\ufeff"):
-            raise PolicyLoadError(
-                "policy JSON starts with a byte-order mark; save the document "
-                "as UTF-8 without a BOM"
-            )
+        text = _decode_policy_text(data, "JSON", max_bytes)
         parsed = _load_strict_json(text)
         try:
             return cls.from_dict(parsed)
         except RecursionError:
             raise PolicyLoadError(
-                f"JSON nesting exceeds {_MAX_JSON_DEPTH} levels; a policy "
+                f"JSON nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy "
                 "document nests only a handful of levels (document, rules, "
                 "bound values)"
             ) from None
@@ -852,15 +1183,88 @@ class PolicyDocument:
         :class:`PolicyValidationError`.
         """
         _validate_max_bytes(max_bytes)
-        with open(path, "rb") as handle:
-            raw = handle.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise PolicyLoadError(
-                f"policy JSON file {os.fspath(path)!r} is over the "
-                f"{max_bytes}-byte limit; pass max_bytes explicitly for a "
-                "larger document"
-            )
+        raw = _read_policy_file(path, "JSON", max_bytes)
         return cls.from_json(raw, max_bytes=max_bytes)
+
+    @classmethod
+    def from_yaml(
+        cls,
+        data: Union[str, bytes, bytearray],
+        *,
+        max_bytes: int = DEFAULT_POLICY_YAML_MAX_BYTES,
+    ) -> "PolicyDocument":
+        """Load a document strictly from YAML text or UTF-8 bytes.
+
+        YAML is an alternate syntax for the same document, never a second
+        semantics: the loaded document validates, canonicalizes, and
+        digests exactly as the equivalent JSON document. Requires PyYAML
+        (``pip install 'safe-agent-l[yaml]'``); without it this raises
+        :class:`ImportError` naming the extra, and the core package stays
+        zero-dependency.
+
+        Stricter than ``yaml.safe_load``, deliberately, for the same
+        reason :meth:`from_json` is stricter than :func:`json.loads`:
+
+        * Same envelope as JSON: ``max_bytes`` size limit (default
+          :data:`DEFAULT_POLICY_YAML_MAX_BYTES`, 1 MiB; UTF-8 byte count
+          for ``str`` input), UTF-8 only, byte-order mark rejected.
+        * Safe-loader only: Python-object and custom tags never
+          construct anything. Only plain scalars, sequences, and
+          mappings load; ``!!set``/``!!binary``/``!!timestamp`` and any
+          other tag are rejected.
+        * Anchors, aliases, and merge keys (``<<``) are rejected: write
+          each value out in full, so the reviewed text is the loaded
+          document and alias expansion cannot inflate it.
+        * Duplicate mapping keys at any depth and non-string mapping
+          keys are rejected instead of silently keeping the last value
+          or producing a document JSON cannot render.
+        * Scalar resolution follows the YAML 1.2 core schema, not
+          PyYAML's YAML 1.1 defaults: ``yes``/``on`` are strings, only
+          ``true``/``false`` are booleans, ``0123`` is decimal 123 (not
+          octal), ``1:30`` and ``1_000`` and bare dates are strings.
+          Explicit tags get the same grammar (``!!bool yes`` is an
+          error). ``.inf``/``.nan`` and float-overflow literals are
+          rejected as non-finite, exactly as JSON rejects
+          ``Infinity``/``NaN``.
+        * One document per stream; unpaired surrogates, integer literals
+          over 4300 digits, and nesting over 200 levels are rejected.
+
+        Load failures raise :class:`PolicyLoadError`; a document that
+        parses but violates the schema raises
+        :class:`PolicyValidationError`, exactly as :meth:`from_dict` does.
+        """
+        _validate_max_bytes(max_bytes)
+        text = _decode_policy_text(data, "YAML", max_bytes)
+        parsed = _load_strict_yaml(text)
+        try:
+            return cls.from_dict(parsed)
+        except RecursionError:
+            raise PolicyLoadError(
+                f"YAML nesting exceeds {_MAX_POLICY_DEPTH} levels; a policy "
+                "document nests only a handful of levels (document, rules, "
+                "bound values)"
+            ) from None
+
+    @classmethod
+    def from_yaml_file(
+        cls,
+        path: Union[str, "os.PathLike[str]"],
+        *,
+        max_bytes: int = DEFAULT_POLICY_YAML_MAX_BYTES,
+    ) -> "PolicyDocument":
+        """Load a document strictly from a UTF-8 YAML file.
+
+        The file is read with a hard bound: at most ``max_bytes + 1``
+        bytes are read, so an oversized file is rejected by size without
+        being loaded into memory whole. All :meth:`from_yaml` strictness
+        applies, including the PyYAML requirement. A missing or
+        unreadable file raises the usual :class:`OSError`; content
+        problems raise :class:`PolicyLoadError` or
+        :class:`PolicyValidationError`.
+        """
+        _validate_max_bytes(max_bytes)
+        raw = _read_policy_file(path, "YAML", max_bytes)
+        return cls.from_yaml(raw, max_bytes=max_bytes)
 
     @classmethod
     def from_constraints(
@@ -1029,8 +1433,9 @@ class PolicyStore:
     there is no empty state that would silently allow everything, so a
     caller whose first load fails never gets a store at all. Refresh is
     caller-driven (the store spawns no thread and fetches nothing):
-    call :meth:`refresh` with a loader, :meth:`refresh_json_file` for a
-    policy file, or :meth:`update` with a document built elsewhere.
+    call :meth:`refresh` with a loader, :meth:`refresh_json_file` or
+    :meth:`refresh_yaml_file` for a policy file, or :meth:`update` with a
+    document built elsewhere.
 
     Refresh semantics, all preserving the last-known-good document:
 
@@ -1238,6 +1643,40 @@ class PolicyStore:
         """
         return self.refresh(
             lambda: PolicyDocument.from_json_file(path, max_bytes=max_bytes),
+            allow_rollback=allow_rollback,
+        )
+
+    def refresh_yaml(
+        self,
+        data: Union[str, bytes, bytearray],
+        *,
+        max_bytes: int = DEFAULT_POLICY_YAML_MAX_BYTES,
+        allow_rollback: bool = False,
+    ) -> PolicyRefreshResult:
+        """Refresh from strict YAML text/bytes (see ``PolicyDocument.from_yaml``).
+
+        A malformed or schema-invalid document, and a missing PyYAML
+        install, are failed refreshes: the last-known-good document
+        stays active and the failure is recorded.
+        """
+        return self.refresh(
+            lambda: PolicyDocument.from_yaml(data, max_bytes=max_bytes),
+            allow_rollback=allow_rollback,
+        )
+
+    def refresh_yaml_file(
+        self,
+        path: Union[str, "os.PathLike[str]"],
+        *,
+        max_bytes: int = DEFAULT_POLICY_YAML_MAX_BYTES,
+        allow_rollback: bool = False,
+    ) -> PolicyRefreshResult:
+        """Refresh from a strict YAML policy file.
+
+        Same failed-refresh semantics as :meth:`refresh_json_file`.
+        """
+        return self.refresh(
+            lambda: PolicyDocument.from_yaml_file(path, max_bytes=max_bytes),
             allow_rollback=allow_rollback,
         )
 

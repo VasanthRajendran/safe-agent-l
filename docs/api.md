@@ -108,6 +108,14 @@ provably contradictory rules are rejected at construction.
   duplicate-key, non-finite-number, unpaired-surrogate, and non-UTF-8
   rejection, raising `PolicyLoadError` for load failures and
   `PolicyValidationError` for schema violations.
+- `PolicyDocument.from_yaml(data, max_bytes=DEFAULT_POLICY_YAML_MAX_BYTES)`
+  / `PolicyDocument.from_yaml_file(path, max_bytes=...)` — strict YAML
+  loading (optional `[yaml]` extra; `ImportError` naming the extra
+  without PyYAML): safe-loader only, YAML 1.2 core scalar resolution,
+  anchors/aliases/merge keys, custom and non-JSON tags, duplicate and
+  non-string keys, and non-finite numbers rejected with
+  `PolicyLoadError`. Same document, canonical JSON, and digest as the
+  equivalent JSON.
 - `PolicyDocument.from_constraints(policy_id, version, constraints, rule_ids)`
   — convert in-code constraints; rule IDs are required, never generated.
 - `to_dict()` / `canonical_json()` — JSON-compatible dict (deep copy) and
@@ -138,9 +146,12 @@ thread, and fetches nothing.
   atomically (`changed=True`, generation increments).
 - `update(document, allow_rollback=False)`,
   `refresh_json(data, max_bytes=...)`,
-  `refresh_json_file(path, max_bytes=...)` — the same refresh rules for
-  a document built elsewhere or strict-JSON sources; file/parse/schema
-  failures are failed refreshes, not exceptions.
+  `refresh_json_file(path, max_bytes=...)`,
+  `refresh_yaml(data, max_bytes=...)`,
+  `refresh_yaml_file(path, max_bytes=...)` — the same refresh rules for
+  a document built elsewhere or strict JSON/YAML sources; file/parse/
+  schema failures (and a missing `[yaml]` extra) are failed refreshes,
+  not exceptions.
 - `current_document`, `policy_id`, `generation`,
   `consecutive_refresh_failures`, `last_refresh_error`,
   `last_refresh_attempt_at`, `last_successful_refresh_at`,
@@ -282,6 +293,6 @@ has an argument with that name.
 |---|---|---|
 | `InvalidConstraintError` | `Constraint` | malformed rule at construction |
 | `PolicyValidationError` | `PolicyDocument`, `PolicyRule` | malformed or contradictory policy document; `path` locates the value |
-| `PolicyLoadError` | `PolicyDocument.from_json`, `from_json_file` | strict JSON load failure: oversized, non-UTF-8, duplicate keys, non-finite numbers, syntax errors |
+| `PolicyLoadError` | `PolicyDocument.from_json`, `from_json_file`, `from_yaml`, `from_yaml_file` | strict JSON/YAML load failure: oversized, non-UTF-8, duplicate keys, non-finite numbers, syntax errors; YAML anchors/aliases/merge keys and non-JSON tags |
 | `TraceIncompleteError` | `DecisionLogger.log` | trace below the completeness bar |
 | `ValueError` | `CircuitBreaker`, `AnomalyDetector`, `TimeoutToSafeDefault` | invalid configuration parameters |

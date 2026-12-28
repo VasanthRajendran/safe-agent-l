@@ -102,3 +102,15 @@ jobs:
         run: pip install -e ".[dev,langchain]"
       - name: Run LangChain integration tests
         run: pytest tests/test_langchain_integration.py
+
+  yaml-policy-loading:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package with YAML extra
+        run: pip install -e ".[dev,yaml]"
+      - name: Run YAML policy loading tests
+        run: pytest tests/test_policy_yaml.py

@@ -47,6 +47,9 @@ dependencies = []
 langchain = [
     "langchain>=1.0,<2; python_version >= '3.10'",
 ]
+yaml = [
+    "PyYAML>=6.0.2,<7",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
@@ -87,6 +90,12 @@ no_implicit_optional = true
 check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
+
+# PyYAML is an optional extra, imported lazily inside the YAML loader;
+# the core typechecks without it installed.
+[[tool.mypy.overrides]]
+module = "yaml.*"
+ignore_missing_imports = true
 
 [tool.coverage.run]
 source = ["safeagentl"]

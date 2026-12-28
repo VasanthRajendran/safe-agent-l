@@ -20,6 +20,22 @@ which will always be listed here).
 
 ### Added
 
+- Optional strict YAML policy loading (roadmap item 9):
+  `PolicyDocument.from_yaml(text_or_bytes)` /
+  `from_yaml_file(path)` and `PolicyStore.refresh_yaml` /
+  `refresh_yaml_file`, via the new `[yaml]` extra (PyYAML); the core
+  stays zero-dependency and YAML loading without PyYAML raises
+  `ImportError` naming the extra. YAML is an alternate syntax for the
+  same document — same validation, canonical JSON, and digest as the
+  equivalent JSON. Safe-loader only, with YAML 1.2 core scalar
+  resolution instead of PyYAML's YAML 1.1 defaults (`yes`/`on` are
+  strings, only `true`/`false` are booleans, `0123` is decimal,
+  `1:30`/`1_000`/bare dates are strings); anchors, aliases, merge
+  keys, custom and non-JSON tags (`!!set`, `!!binary`, `!!timestamp`,
+  Python tags), duplicate and non-string mapping keys, non-finite
+  numbers, multiple documents, and the same size/encoding limits as
+  JSON are rejected with `PolicyLoadError`. See
+  `docs/policy-documents.md`.
 - Nested field paths and length constraints (roadmap item 8):
   `Constraint(..., path=("address", "city"))` and the optional `path`
   list on a policy rule restrict `action[field]` at explicit mapping
@@ -73,7 +89,7 @@ which will always be listed here).
   bytes (including UTF-16/32 and a BOM), oversized integer literals, and
   excessive nesting are rejected with the new `PolicyLoadError`; schema
   violations still raise `PolicyValidationError`. JSON is the canonical
-  serialized form; YAML loading is not included.
+  serialized form; YAML is an optional alternate syntax (item 9 above).
 
 ## [0.3.0] - 2026-12-17
 
