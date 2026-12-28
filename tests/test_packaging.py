@@ -52,3 +52,14 @@ def test_coverage_gate_is_set_at_measured_baseline():
     match = re.search(r"^fail_under = (\d+)$", PYPROJECT, re.MULTILINE)
     assert match, "coverage fail_under gate missing from pyproject.toml"
     assert int(match.group(1)) == 82
+
+
+def test_yaml_extra_declares_pyyaml_and_ci_runs_it():
+    # Roadmap item 9: YAML loading is optional; PyYAML belongs in the
+    # [yaml] extra only, and CI must exercise that extra so the YAML
+    # tests cannot silently skip everywhere.
+    assert re.search(r'^yaml = \[\n    "PyYAML>=6\.0\.2,<7",\n\]$', PYPROJECT, re.MULTILINE), (
+        "pyproject must declare the yaml extra with a bounded PyYAML"
+    )
+    assert 'pip install -e ".[dev,yaml]"' in WORKFLOW
+    assert "tests/test_policy_yaml.py" in WORKFLOW

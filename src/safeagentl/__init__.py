@@ -4,7 +4,8 @@ Modules:
 
 * :mod:`safeagentl.constraints`     — constraint enforcement at the governed boundary
 * :mod:`safeagentl.policy`          — validated, immutable policy documents,
-  strict JSON loading, refreshable policy snapshots
+  strict JSON loading, optional strict YAML loading,
+  refreshable policy snapshots
 * :mod:`safeagentl.explainability`  — unsigned decision traces
 * :mod:`safeagentl.safety`          — independent safety layers and circuit breaker
 * :mod:`safeagentl.network`         — timeout-to-deny and last-known-good policy
@@ -44,6 +45,7 @@ from .explainability import DecisionLogger, DecisionTrace, TraceIncompleteError,
 from .network import PartitionTolerantCache, Priority, PriorityRouter, TimeoutToSafeDefault
 from .policy import (
     DEFAULT_POLICY_JSON_MAX_BYTES,
+    DEFAULT_POLICY_YAML_MAX_BYTES,
     POLICY_SCHEMA_VERSION,
     PolicyDocument,
     PolicyLoadError,
@@ -77,6 +79,7 @@ __all__ = [
     "InvalidConstraintError",
     "POLICY_SCHEMA_VERSION",
     "DEFAULT_POLICY_JSON_MAX_BYTES",
+    "DEFAULT_POLICY_YAML_MAX_BYTES",
     "PolicyDocument",
     "PolicyRule",
     "PolicyValidationError",

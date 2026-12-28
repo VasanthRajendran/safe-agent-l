@@ -138,6 +138,64 @@ A missing or unreadable file raises the usual `OSError`. Loading never
 fetches anything: no URLs, no includes, no environment substitution — the
 bytes you hand it are the whole policy.
 
+## Loading from YAML (optional, strict)
+
+YAML is an alternate syntax for the same document, never a second
+semantics: a YAML-loaded document validates, canonicalizes, and digests
+exactly as the equivalent JSON document. It needs the optional extra
+(the core stays zero-dependency):
+
+```bash
+pip install "safe-agent-l[yaml]"
+```
+
+```python
+policy = PolicyDocument.from_yaml_file("pricing.policy.yaml")
+# or: PolicyDocument.from_yaml(text_or_bytes)
+```
+
+```yaml
+policy_id: pricing
+version: 3
+schema_version: 1
+rules:
+  - rule_id: price-floor
+    field: price
+    op: gte
+    bound: 19.99
+    required: true
+```
+
+Without PyYAML installed, `from_yaml` raises `ImportError` naming the
+extra. With it, loading is stricter than `yaml.safe_load`, for the same
+reason JSON loading is stricter than `json.loads`. Rejected with
+`PolicyLoadError`:
+
+- the same envelope as JSON: 1 MiB default size limit
+  (`DEFAULT_POLICY_YAML_MAX_BYTES`, overridable via `max_bytes=`; files
+  read with a hard bound), UTF-8 only, byte-order mark rejected;
+- anything but plain scalars, sequences, and mappings: Python-object
+  and custom tags never construct anything, and `!!set`, `!!binary`,
+  `!!timestamp`, and every other tag are rejected (safe-loader only);
+- anchors, aliases, and merge keys (`<<`): write each value out in
+  full, so the reviewed text is the loaded document and alias
+  expansion cannot inflate it;
+- duplicate mapping keys at any depth and non-string mapping keys,
+  instead of silently keeping the last value or producing a document
+  JSON cannot render;
+- non-finite numbers (`.inf`, `.nan`, float-overflow literals),
+  unpaired surrogates, integer literals over 4300 digits, nesting over
+  200 levels, and more than one document in a stream.
+
+Scalar resolution follows the YAML 1.2 core schema, not PyYAML's YAML
+1.1 defaults: `yes`/`on`/`off` are strings, only `true`/`false` are
+booleans, `0123` is decimal 123 (not octal 83), and `1:30`, `1_000`,
+and bare dates are strings. Explicit tags get the same grammar, so
+`!!bool yes` is an error, not `True`. Schema violations still raise
+`PolicyValidationError` exactly as `from_dict` does — for example
+`version: yes` is the string `"yes"` and fails as a non-integer
+version, loudly, instead of becoming a boolean.
+
 ## Canonical JSON and digest
 
 `policy.canonical_json()` renders the document with sorted object keys and
@@ -189,6 +247,7 @@ result = store.refresh_json_file("pricing.policy.json")
 if not result.success:
     log.warning("policy refresh failed, last-known-good active: %s", result.error)
 # or: store.refresh(lambda: PolicyDocument.from_json(fetch_bytes()))
+# or: store.refresh_yaml_file("pricing.policy.yaml")  # [yaml] extra
 # or: store.update(document_built_elsewhere)
 ```
 
@@ -232,9 +291,12 @@ Semantics:
 
 ## Limits
 
-- JSON is the only serialized form loaded. YAML policy loading is not
-  included; convert YAML to JSON with a trusted tool first if needed, and
-  review the JSON that actually gets loaded.
+- JSON is the canonical serialized form; YAML (optional `[yaml]` extra)
+  is an alternate syntax for the same document with the same digest.
+  There is no YAML *writing*: canonical JSON is what gets digested,
+  diffed, and recorded in traces. YAML anchors, aliases, and merge
+  keys are rejected rather than expanded, so a policy that needs a
+  repeated value spells it out each time.
 - Nested paths traverse mappings only: no list indices, wildcards, or
   expressions, and a path is at most 16 segments below `field`. Rules on
   different paths are enforced as separate groups in registration order;

@@ -129,6 +129,12 @@ For the optional LangChain tool-call adapter (Python 3.10+):
 pip install "safe-agent-l[langchain]"
 ```
 
+For optional strict YAML policy loading (JSON loading needs no extra):
+
+```bash
+pip install "safe-agent-l[yaml]"
+```
+
 ## Quickstart
 
 ```python
