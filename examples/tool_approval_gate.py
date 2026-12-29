@@ -44,17 +44,44 @@ SCRIPTED_PROPOSALS: List[Dict[str, Any]] = [
 
 
 def execute_tool(action: Dict[str, Any]) -> None:
-    """Simulate the execution of an approved tool call."""
+    """Execute an approved tool call in this simulation.
+
+    Args:
+        action: Approved action containing a ``tool`` name and optional
+            ``order_id`` used to form the printed execution message.
+
+    Returns:
+        None. The function prints the simulated execution and does not
+        return an action or decision.
+    """
     print(f"    executed: {action['tool']}({action.get('order_id', '')})")
 
 
 def escalate_to_human(decision) -> None:
-    """Escalate a denied action for human review instead of executing it."""
+    """Escalate a denied decision for human review instead of execution.
+
+    Args:
+        decision: Denied decision object whose ``reason`` describes why the
+            proposed action was rejected.
+
+    Returns:
+        None. The function prints the escalation reason and does not execute
+        or modify the decision.
+    """
     print(f"    escalated to human review: {decision.reason}")
 
 
 def export_audit_log(logger: DecisionLogger, path: str) -> int:
-    """Export every decision trace to a JSONL audit file for compliance review."""
+    """Export every decision trace to a JSON Lines audit file.
+
+    Args:
+        logger: Decision logger containing the trace records to export.
+        path: Filesystem path of the audit file to create or overwrite.
+
+    Returns:
+        The number of traces exported, which is the same as the number of
+        entries in ``logger``.
+    """
     with open(path, "w", encoding="utf-8") as fh:
         for trace in logger.all_traces():
             fh.write(json.dumps(trace.to_dict(), default=str) + "\n")
@@ -62,7 +89,15 @@ def export_audit_log(logger: DecisionLogger, path: str) -> int:
 
 
 def main() -> None:
-    """Run the approval-gate example and show how policy violations are handled."""
+    """Run the approval-gate example and demonstrate policy handling.
+
+    Args:
+        None. The example uses the module-level list of scripted proposals.
+
+    Returns:
+        None. The function prints decisions and audit details, writes
+        ``tool_gate_audit.jsonl``, and returns no value.
+    """
     constraint_engine = ConstraintEngine(
         [
             Constraint(field="tool", op="in", bound=ALLOWED_TOOLS, reason="tool allowlist"),
