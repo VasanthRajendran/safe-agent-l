@@ -70,6 +70,9 @@ which will always be listed here).
   nothing; staleness is evaluated at snapshot capture. See
   `docs/policy-documents.md`.
 
+- Healthcare tool-approval example (`examples/tool_healthcare.py`) showing an
+  approved-tool allowlist, autonomous medication dose limit, clinical review
+  escalation, and decision-trace audit export.
 - Validated, immutable policy documents (`safeagentl.policy`): a named,
   versioned rule set (`policy_id`, positive-integer `version`,
   `schema_version` 1) with stable, unique rule IDs, strict schema
