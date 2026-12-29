@@ -193,6 +193,7 @@ tool-calling gates, workflow guardrails, and audit-log export, and
 
 - [`examples/pricing_agent.py`](examples/pricing_agent.py) — pricing agent with all four pillars, including timeout and partition handling
 - [`examples/tool_approval_gate.py`](examples/tool_approval_gate.py) — approval gate for a tool-calling agent, with audit-log export
+- [`examples/tool_healthcare.py`](examples/tool_healthcare.py) — healthcare tool-approval gate with dose limits and clinical escalation
 - [`examples/generic_agent_guard.py`](examples/generic_agent_guard.py) — generic tool-calling agent example with allowed and denied operations
 - [`examples/refund_supervisor.py`](examples/refund_supervisor.py) — bounded delegation, revocation mid-run, and receipt verification
 
