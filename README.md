@@ -195,6 +195,7 @@ tool-calling gates, workflow guardrails, and audit-log export, and
 - [`examples/tool_approval_gate.py`](examples/tool_approval_gate.py) — approval gate for a tool-calling agent, with audit-log export
 - [`examples/generic_agent_guard.py`](examples/generic_agent_guard.py) — generic tool-calling agent example with allowed and denied operations
 - [`examples/refund_supervisor.py`](examples/refund_supervisor.py) — bounded delegation, revocation mid-run, and receipt verification
+- [`examples/policy_file_agent.py`](examples/policy_file_agent.py) — policy loaded from a reviewed JSON file, refresh failure on last-known-good, version swap, stale denial
 
 The LangChain adapter provides sync and async middleware that intercepts tool
 calls immediately before execution. See the
@@ -218,6 +219,8 @@ Full reference: [docs/api.md](docs/api.md). Concepts and design rationale:
 [docs/concepts.md](docs/concepts.md). Policies can also be defined as
 validated, versioned documents with stable rule IDs and a digest identity
 recorded in every trace: [docs/policy-documents.md](docs/policy-documents.md).
+Every failure path and its reason code: [docs/failure-handling.md](docs/failure-handling.md).
+Upgrading from 0.3: [docs/migrating-to-0.4.md](docs/migrating-to-0.4.md).
 
 ## API stability
 

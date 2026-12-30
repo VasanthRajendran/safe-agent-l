@@ -9,6 +9,8 @@ which will always be listed here).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Fixed
 
 - Pricing-agent example is now deterministic per run, not only per
@@ -20,6 +22,18 @@ which will always be listed here).
 
 ### Added
 
+- Tested policy/failure-handling workflows and 0.3 to 0.4 migration
+  notes (roadmap item 10): `examples/policy_file_agent.py` loads the
+  bundled `examples/pricing.policy.json` strictly, enforces it through
+  a `PolicyStore`, survives a malformed refresh on last-known-good,
+  swaps in a version-2 policy, and denies `policy_stale` past the
+  stale limit without proposing; pinned end-to-end by
+  `tests/test_policy_file_example.py`. New `docs/failure-handling.md`
+  maps every failure path (proposal, timeout, constraint, safety,
+  audit-write, policy load/refresh, authorization) to its reason code
+  and honest limits, and `docs/migrating-to-0.4.md` covers adopting
+  policy documents incrementally. 0.4.0 is additive: no public API
+  removed or renamed, core still zero-dependency.
 - Optional strict YAML policy loading (roadmap item 9):
   `PolicyDocument.from_yaml(text_or_bytes)` /
   `from_yaml_file(path)` and `PolicyStore.refresh_yaml` /
@@ -199,7 +213,8 @@ First release published to PyPI: `pip install safe-agent-l`.
   around any `propose_fn`, with `assess_conformance()` self-assessment.
 - Test suite (48 tests), end-to-end pricing example, MIT license, CI.
 
-[Unreleased]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.2.2...v0.3.0
 [0.2.2]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/VasanthRajendran/safe-agent-l/compare/v0.2.0...v0.2.1
