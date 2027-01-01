@@ -8,12 +8,11 @@ something here matters to you — that is the main input for prioritization.
 
 - ~~**Publish to PyPI**~~ — shipped in 0.2.0; releases now publish
   automatically via Trusted Publishing (see RELEASING.md).
-- **Declarative policy loading**: define `ConstraintEngine` configurations
-  in JSON so policies can be reviewed and versioned outside code —
-  validated immutable policy documents with strict JSON loading,
-  refreshable last-known-good policy snapshots (stale-limit denial),
-  and optional strict YAML loading via the `[yaml]` extra landed in
-  the unreleased 0.4.0 work.
+- ~~**Declarative policy loading**~~ — shipped in 0.4.0: validated
+  immutable policy documents, strict JSON loading, refreshable
+  last-known-good policy snapshots (stale-limit denial), optional
+  strict YAML loading via the `[yaml]` extra, nested paths and length
+  constraints, and a tested policy-file example.
 - **More constraint operators**: regex match, length bounds, nested-field
   paths (`payment.amount`), cross-field rules.
 - **Async support**: `async def decide()` and an async-friendly
@@ -29,9 +28,9 @@ something here matters to you — that is the main input for prioritization.
   AutoGen, kept out of the core so the base library stays dependency-free.
 - **OpenTelemetry trace emission** for decision traces, so audit events land
   in existing observability pipelines.
-- ~~**Policy versioning**~~ — traces record the governing policy
-  identity (and, for `PolicyStore` decisions, generation, age, and
-  staleness) in the unreleased 0.4.0 work.
+- ~~**Policy versioning**~~ — shipped in 0.4.0: traces record the
+  governing policy identity (and, for `PolicyStore` decisions,
+  generation, age, and staleness).
 
 ## Longer term / exploratory
 

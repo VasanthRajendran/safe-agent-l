@@ -11,6 +11,8 @@ fail-closed behavior under timeouts and network degradation.
 |---|---|
 | Understand the design and the four controls | [concepts.md](concepts.md) |
 | Define policy as a validated, versioned document | [policy-documents.md](policy-documents.md) |
+| See what fails closed, and how | [failure-handling.md](failure-handling.md) |
+| Upgrade from 0.3 to 0.4 | [migrating-to-0.4.md](migrating-to-0.4.md) |
 | Look up a class or method | [api.md](api.md) |
 | Put this in front of an existing agent | [integrations.md](integrations.md) |
 | Understand the threat model and its limits | [security.md](security.md) |

@@ -1,0 +1,33 @@
+{
+    "description": "Pricing guardrails for the policy-file example",
+    "policy_id": "pricing",
+    "rules": [
+        {
+            "bound": 19.99,
+            "field": "price",
+            "op": "gte",
+            "reason": "contractual MAP floor",
+            "required": true,
+            "rule_id": "price-floor"
+        },
+        {
+            "bound": 499.99,
+            "field": "price",
+            "mode": "clip",
+            "op": "lte",
+            "reason": "catalog ceiling",
+            "rule_id": "price-ceiling"
+        },
+        {
+            "bound": [
+                "USD"
+            ],
+            "field": "currency",
+            "op": "in",
+            "required": true,
+            "rule_id": "currency-allowlist"
+        }
+    ],
+    "schema_version": 1,
+    "version": 1
+}
